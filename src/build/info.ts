@@ -4,7 +4,8 @@ import { join, relative, resolve } from "pathe";
 import { version as nitroVersion } from "#nitro/meta";
 import { presetsWithConfig } from "../presets/_types.gen.ts";
 import { writeFile } from "../utils/fs.ts";
-import { mkdir, readFile, stat } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { RolldownOutput } from "rolldown";
 import type { RollupOutput } from "rollup";
@@ -90,7 +91,7 @@ export async function writeBuildInfo(
     },
   };
 
-  await writeFile(buildInfoPath, JSON.stringify(buildInfo, null, 2), true);
+  await writeFile(buildInfoPath, JSON.stringify(buildInfo, null, 2), nitro.logger);
 
   const lastBuild = join(nitro.options.rootDir, NITRO_WELLKNOWN_DIR, "last-build.json");
   await mkdir(dirname(lastBuild), { recursive: true });
@@ -105,7 +106,7 @@ export async function writeBuildInfo(
 
 export async function writeDevBuildInfo(
   nitro: Nitro,
-  dev: { workerAddress?: WorkerAddress; url?: string }
+  dev: { workerAddress?: WorkerAddress; url?: string; tasksURL?: string }
 ): Promise<void> {
   const buildInfoPath = join(nitro.options.rootDir, NITRO_WELLKNOWN_DIR, "nitro.dev.json");
   const buildInfo: NitroBuildInfo = {
@@ -118,10 +119,19 @@ export async function writeDevBuildInfo(
     },
     dev: {
       pid: process.pid,
+      baseURL: nitro.options.baseURL,
       ...dev,
     },
   };
-  await writeFile(buildInfoPath, JSON.stringify(buildInfo, null, 2));
+  // Atomically, so that CLI commands (`nitro fetch`) never read a partial file
+  const tmpPath = `${buildInfoPath}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmpPath, JSON.stringify(buildInfo, null, 2));
+    await rename(tmpPath, buildInfoPath);
+  } catch (error) {
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 /** Build info of the dev server of the project, if its process is still running. */

@@ -17,6 +17,8 @@ Nitro 会自动检测你处于 [Netlify](https://www.netlify.com) 构建环境�
 
 要添加自定义重定向，请使用 [`routeRules`](/config/routing#routerules)，或将 [`_redirects`](https://docs.netlify.com/routing/redirects/#syntax-for-the-redirects-file) 文件添加到 `public` 目录中。
 
+路由规则中的重定向会作为[强制规则](https://docs.netlify.com/manage/routing/redirects/rewrites-proxies/#shadowing)（`!`）写入 `_redirects`，因此即使路径下存在文件（例如预渲染页面），规则也会生效。如果更具体的路由规则使用 `redirect: false` 排除了某个路径，Nitro 会在重定向前写入一条将该路径重写到自身（静态构建时为 `404.html` 页面）的规则，以避免重定向。这要求规则不限定方法，且路径可用 `_redirects` 表达。否则，范围更广的重定向规则将不再强制执行（构建时会发出警告）。该范围内的文件仍可正常访问，其他路径仍会重定向。您自己的 `_redirects` 文件中的规则排在最前面，优先生效。
+
 要进行部署，只需像平常为 Netlify 执行的那样推送到你的 git 仓库[即可](https://docs.netlify.com/configure-builds/get-started/)。
 
 Nitro 使用 [Netlify Frameworks API](https://docs.netlify.com/build/frameworks/frameworks-api/) 写入构建输出：服务器函数写入 `.netlify/v1/functions`，边缘函数写入 `.netlify/v1/edge-functions`，部署配置写入 `.netlify/v1/config.json`。静态资源写入 `dist`。

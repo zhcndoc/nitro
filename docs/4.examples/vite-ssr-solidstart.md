@@ -21,11 +21,11 @@ icon: i-logos-solidjs-icon
     "build": "vite build"
   },
   "dependencies": {
-    "@solidjs/meta": "^0.29.4",
-    "@solidjs/router": "^1.0.1",
-    "@solidjs/start": "^2.2.0",
+    "@solidjs/meta": "^0.29.8",
+    "@solidjs/router": "^1.0.3",
+    "@solidjs/start": "^2.2.5",
     "nitro": "latest",
-    "solid-js": "^1.9.18",
+    "solid-js": "^1.9.21",
     "vite": "latest"
   },
   "engines": {

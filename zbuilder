@@ -1,3 +1,7 @@
+FROM --platform=$BUILDPLATFORM node:24-bookworm AS cjk
+
+RUN apt-get update -qq && apt-get install -y --no-install-recommends fonts-arphic-gbsn00lp && rm -rf /var/lib/apt/lists/*
+
 FROM --platform=$BUILDPLATFORM node:24-bookworm AS builder
 
 WORKDIR /app
@@ -6,11 +10,22 @@ ENV CI=true
 
 RUN corepack enable pnpm
 
-COPY . .
+COPY package.json ./
+COPY docs/package.json docs/pnpm-lock.yaml docs/pnpm-workspace.yaml ./docs/
 
 WORKDIR /app/docs
 
 RUN pnpm install --frozen-lockfile
+
+COPY . /app
+
+# Undocs only bundles Public Sans. Add a Chinese fallback for the prerendered share cards.
+COPY --from=cjk /usr/share/fonts/truetype/arphic-gbsn00lp/gbsn00lp.ttf /tmp/cjk.ttf
+RUN cp /tmp/cjk.ttf node_modules/undocs/src/server/og-assets/fonts/cjk.ttf && \
+    sed -i -e '/^const fonts = \[/i import cjk from "../../og-assets/fonts/cjk.ttf" with { type: "bytes" };' \
+           -e '/^const fonts = \[/a\  { name: "AR PL SungtiL GB", weight: 400, data: cjk },' \
+           -e 's/fontFamily: "Public Sans"/fontFamily: "Public Sans, AR PL SungtiL GB"/' \
+           node_modules/undocs/src/server/routes/_og/*.get.ts
 
 RUN NITRO_PRESET=static pnpm run build
 

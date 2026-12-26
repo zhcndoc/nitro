@@ -8,6 +8,7 @@ import type {
 import type { Plugin } from "rollup";
 import { defu } from "defu";
 import { unwasmRspack } from "unwasm/plugin/rspack";
+import { unwasmOptions } from "../../dev/workerd-wasm.ts";
 import { baseBuildConfig } from "../config.ts";
 import { builtins } from "../plugins/builtins.ts";
 import { excludeSourcemapSources } from "../plugins/sourcemap.ts";
@@ -116,8 +117,17 @@ export async function getRspackConfig(
     },
     module: {
       parser: {
-        // `import.meta.*` replacements are applied by Nitro, others are kept as is (runtime values)
-        javascript: { importMeta: false, url: !!nitro.options.node, worker: false },
+        // `import.meta.*` replacements are applied by Nitro, others are kept as is (runtime values).
+        // A static `import("./mod")` is still parsed, so chunks and lazy handlers keep splitting.
+        // Every other `import()` stays native (`import(expr)`, `import(\`./dir/${name}.js\`)`), as with
+        // rolldown and rollup. An unknown request would otherwise compile to
+        // `__rspack_empty_async_context` and reject every call.
+        javascript: {
+          importMeta: false,
+          url: !!nitro.options.node,
+          worker: false,
+          importDynamic: false,
+        },
       },
       rules: [
         { test: /\.[cm]?[jt]sx?$/, resolve: { fullySpecified: false } },
@@ -140,9 +150,16 @@ export async function getRspackConfig(
         entryOnly: true,
         test: /\.m?js$/,
       }),
-      nitro.options.wasm !== false && unwasmRspack(nitro.options.wasm || {}),
+      nitro.options.wasm !== false && unwasmRspack(unwasmOptions(nitro)),
       Object.keys(base.env.inject).length > 0 &&
         new rspack.ProvidePlugin(base.env.inject as Record<string, string | string[]>),
+      // Rspack skips `resolve.alias` for URI schemes (`cloudflare:*` stubs of the prerenderer)
+      Object.keys(base.aliases).some((id) => id.startsWith("cloudflare:")) &&
+        new rspack.NormalModuleReplacementPlugin(/^cloudflare:/, (data) => {
+          if (base.aliases[data.request] && !externals.has(data.request)) {
+            data.request = base.aliases[data.request];
+          }
+        }),
       ...rollup.plugins,
     ],
     optimization: {

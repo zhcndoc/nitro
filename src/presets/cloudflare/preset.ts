@@ -3,10 +3,12 @@ import { writeFile } from "../_utils/fs.ts";
 import type { Nitro } from "nitro/types";
 import { join, resolve } from "pathe";
 import { presetsDir } from "#nitro/meta";
-import { unenvCfExternals } from "./unenv/preset.ts";
+import { unenvCfExternals, unenvCfPrerender } from "./unenv/preset.ts";
 import { extendEnv } from "../../build/env.ts";
 import {
+  CLOUDFLARE_MODULE_COMMANDS,
   enableNodeCompat,
+  setupWranglerCommands,
   writeWranglerConfig,
   writeCFRoutes,
   writeCFHeaders,
@@ -55,6 +57,9 @@ const cloudflarePages = defineNitroPreset(
         extendEnv(nitro, unenvCfExternals);
         await enableNodeCompat(nitro);
         setupEntryExports(nitro);
+      },
+      "prerender:init": (prerenderer) => {
+        extendEnv(prerenderer, unenvCfPrerender);
       },
       async compiled(nitro: Nitro) {
         await writeWranglerConfig(nitro, "pages");
@@ -126,10 +131,7 @@ const cloudflareModule = defineNitroPreset(
     },
     exportConditions: ["workerd", "worker"],
     minify: false,
-    commands: {
-      preview: "npx wrangler --cwd ./ dev",
-      deploy: "npx wrangler --cwd ./ deploy",
-    },
+    commands: { ...CLOUDFLARE_MODULE_COMMANDS },
     rollupConfig: {
       output: {
         format: "esm",
@@ -146,8 +148,12 @@ const cloudflareModule = defineNitroPreset(
       "build:before": async (nitro) => {
         extendEnv(nitro, unenvCfExternals);
         await enableNodeCompat(nitro);
+        await setupWranglerCommands(nitro);
         setupEntryExports(nitro);
         setupTracingBridge(nitro);
+      },
+      "prerender:init": (prerenderer) => {
+        extendEnv(prerenderer, unenvCfPrerender);
       },
       async compiled(nitro: Nitro) {
         await writeWranglerConfig(nitro, "module");

@@ -1,4 +1,5 @@
 import type { Nitro, RollupConfig } from "nitro/types";
+import type { Plugin } from "rollup";
 import { defu } from "defu";
 import alias from "@rollup/plugin-alias";
 import commonjs from "@rollup/plugin-commonjs";
@@ -7,9 +8,11 @@ import json from "@rollup/plugin-json";
 import { nodeResolve } from "@rollup/plugin-node-resolve";
 import { oxc } from "../plugins/oxc.ts";
 import { assetUrls } from "../plugins/asset-urls.ts";
+import { isNodeBuiltin } from "../plugins/builtins.ts";
 import { baseBuildConfig } from "../config.ts";
 import { baseBuildPlugins, withBuildPlugins } from "../plugins.ts";
-import { getChunkName, libChunkName, NODE_MODULES_RE } from "../chunks.ts";
+import { getChunkName, libManualChunks } from "../chunks.ts";
+import { virtualFilters } from "./_virtual-filters.ts";
 
 export const getRollupConfig = async (nitro: Nitro): Promise<RollupConfig> => {
   const base = await baseBuildConfig(nitro);
@@ -41,7 +44,7 @@ export const getRollupConfig = async (nitro: Nitro): Promise<RollupConfig> => {
       alias({ entries: base.aliases }),
       nodeResolve({
         extensions: base.extensions,
-        preferBuiltins: !!nitro.options.node,
+        preferBuiltins: nitro.options.node ? isNodeBuiltin : false,
         rootDir: nitro.options.rootDir,
         exportConditions: nitro.options.exportConditions,
       }),
@@ -49,7 +52,9 @@ export const getRollupConfig = async (nitro: Nitro): Promise<RollupConfig> => {
         ...nitro.options.commonJS,
       }),
       (json as unknown as typeof json.default)(),
-      (inject as unknown as typeof inject.default)(base.env.inject),
+      ...(Object.keys(base.env.inject).length > 0
+        ? [(inject as unknown as typeof inject.default)(base.env.inject)]
+        : []),
       // Emitted files are read from the filesystem, which worker runtimes do not have
       nitro.options.node && (await assetUrls(nitro)),
     ]),
@@ -70,13 +75,11 @@ export const getRollupConfig = async (nitro: Nitro): Promise<RollupConfig> => {
       sourcemap: nitro.options.sourcemap,
       sourcemapExcludeSources: true,
       sourcemapIgnoreList: (id) => id.includes("node_modules"),
-      manualChunks(id: string) {
-        if (NODE_MODULES_RE.test(id)) {
-          return libChunkName(id);
-        }
-      },
+      manualChunks: libManualChunks,
     },
   } satisfies RollupConfig;
+
+  config.plugins = (config.plugins as Plugin[]).map((plugin) => virtualFilters(plugin));
 
   config = defu(nitro.options.rollupConfig as any, config);
 

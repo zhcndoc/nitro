@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   extractLinks,
   formatPrerenderRoute,
+  getLinkParents,
   matchesIgnorePattern,
 } from "../../src/prerender/utils.ts";
 import type { PrerenderRoute } from "nitro/types";
@@ -18,8 +19,62 @@ describe("prerender utils", () => {
     expect(links).toEqual(["/base/missing"]);
 
     const error = Object.assign(new Error("[404] Not Found"), { status: 404 });
-    const output = formatPrerenderRoute({ route: "/missing", error } as PrerenderRoute);
-    expect(output).toContain("Linked from /base/parent");
+    expect(getLinkParents("/missing")).toEqual(["/base/parent"]);
+    expect(formatPrerenderRoute({ route: "/missing", error } as PrerenderRoute)).not.toContain(
+      "Linked from"
+    );
+    const route = {
+      route: "/missing",
+      error,
+      linkedFrom: getLinkParents("/missing"),
+    } as PrerenderRoute;
+    expect(formatPrerenderRoute(route)).toContain("Linked from /base/parent");
+  });
+
+  it("stores parents by the decoded route", async () => {
+    await extractLinks(`<a href="/caf%C3%A9">café</a>`, "/", new Response(), true);
+    expect(getLinkParents("/café")).toEqual(["/"]);
+  });
+
+  it("skips crawled links it cannot decode", async () => {
+    const links = await extractLinks(
+      `<a href="/price/100%">price</a><a href="/a%20b">a</a><a href="/about">about</a>`,
+      "/",
+      new Response(),
+      true
+    );
+    expect(links).toEqual(["/a%20b", "/about"]);
+  });
+
+  it("skips links with an uppercase file extension", async () => {
+    const links = await extractLinks(
+      `<a href="/brochure.pdf">a</a><a href="/brochure.PDF">b</a><a href="/data.JSON">c</a><a href="/about">d</a>`,
+      "/",
+      new Response(),
+      true
+    );
+    expect(links).toEqual(["/data.JSON", "/about"]);
+  });
+
+  it("crawls links ending with a mixed-case dotted name", async () => {
+    const links = await extractLinks(
+      `<a href="/api/System.String">a</a>`,
+      "/",
+      new Response(),
+      true
+    );
+    expect(links).toEqual(["/api/System.String"]);
+  });
+
+  it("skips header links it cannot decode", async () => {
+    const res = new Response(null, { headers: { "x-nitro-prerender": "/ignored%,/api/ok" } });
+    expect(await extractLinks("", "/", res, false)).toEqual(["/api/ok"]);
+  });
+
+  it("does not throw when a header link cannot be decoded", async () => {
+    const res = new Response(null, { headers: { "x-nitro-prerender": "/ignored%25" } });
+    expect(await extractLinks("", "/", res, false)).toEqual(["/ignored%"]);
+    expect(getLinkParents("/ignored%")).toEqual([]);
   });
 
   describe("matchesIgnorePattern", () => {
@@ -57,6 +112,16 @@ describe("prerender utils", () => {
 
     it("matches a RegExp", () => {
       expect(matches(/post$/, paths)).toEqual(["/blog/post", "/blog-post"]);
+    });
+
+    it("matches consecutive paths with a global or sticky RegExp", () => {
+      const paths = ["/draft/one", "/draft/two", "/public", "/public/draft/one"];
+      expect(matches(/\/draft\//g, paths)).toEqual([
+        "/draft/one",
+        "/draft/two",
+        "/public/draft/one",
+      ]);
+      expect(matches(/\/draft\//y, paths)).toEqual(["/draft/one", "/draft/two"]);
     });
 
     it("matches a function returning `true`", () => {

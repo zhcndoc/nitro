@@ -38,7 +38,12 @@ export async function extractLinks(
       }
 
       const link = escapeHtml(node.attributes.href);
-      if (!decodeURIComponent(link).startsWith("#") && allowedExtensions.has(getExtension(link))) {
+      const decodedLink = tryDecodeURIComponent(link);
+      if (
+        decodedLink !== undefined &&
+        !decodedLink.startsWith("#") &&
+        allowedExtensions.has(getExtension(link))
+      ) {
         _links.push(link);
       }
     });
@@ -46,7 +51,12 @@ export async function extractLinks(
 
   // Extract from x-nitro-prerender headers
   const header = res.headers.get("x-nitro-prerender") || "";
-  _links.push(...header.split(",").map((i) => decodeURIComponent(i.trim())));
+  for (const value of header.split(",")) {
+    const link = tryDecodeURIComponent(value.trim());
+    if (link) {
+      _links.push(link);
+    }
+  }
 
   for (const link of _links.filter(Boolean)) {
     const _link = parseURL(link);
@@ -60,8 +70,13 @@ export async function extractLinks(
     links.push(_link.pathname + _link.search);
   }
   for (const _link of links) {
-    // Keyed by route (relative to `baseURL`), as reported by `formatPrerenderRoute`
-    const link = withoutBase(_link, baseURL);
+    // Keyed by the decoded route relative to `baseURL`
+    let link: string;
+    try {
+      link = decodeURI(withoutBase(_link, baseURL));
+    } catch {
+      continue;
+    }
     const _parents = linkParents.get(link);
     if (_parents) {
       _parents.add(from);
@@ -72,24 +87,40 @@ export async function extractLinks(
   return links;
 }
 
-const EXT_REGEX = /\.[\da-z]+$/;
+function tryDecodeURIComponent(value: string): string | undefined {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return undefined;
+  }
+}
+
+const EXT_REGEX = /\.(?:[\da-z]+|[\dA-Z]+)$/;
 
 function getExtension(link: string): string {
   const pathname = parseURL(link).pathname;
-  return (pathname.match(EXT_REGEX) || [])[0] || "";
+  return (pathname.match(EXT_REGEX) || [])[0]?.toLowerCase() || "";
+}
+
+export function getLinkParents(route: string): string[] {
+  return [...(linkParents.get(route) ?? [])];
+}
+
+export function clearLinkParents() {
+  linkParents.clear();
 }
 
 export function formatPrerenderRoute(route: PrerenderRoute) {
   let str = `  ├─ ${route.route} (${route.generateTimeMS}ms)`;
 
   if (route.error) {
-    const parents = linkParents.get(route.route);
+    const parents = route.linkedFrom;
     const errorColor = colors[route.error.status === 404 ? "yellow" : "red"];
-    const errorLead = parents?.size ? "├──" : "└──";
+    const errorLead = parents?.length ? "├──" : "└──";
     str += `\n  │ ${errorLead} ${errorColor(route.error.message || "unknown error")}`;
 
-    if (parents?.size) {
-      str += `\n${[...parents.values()].map((link) => `  │ └── Linked from ${link}`).join("\n")}`;
+    if (parents?.length) {
+      str += `\n${parents.map((link) => `  │ └── Linked from ${link}`).join("\n")}`;
     }
   }
 
@@ -123,7 +154,7 @@ export function matchesIgnorePattern(path: string, pattern: IgnorePattern) {
   }
 
   if (pattern instanceof RegExp) {
-    return pattern.test(path);
+    return path.search(pattern) !== -1;
   }
 
   return false;

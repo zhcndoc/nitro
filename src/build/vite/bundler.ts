@@ -1,9 +1,11 @@
 import { defu } from "defu";
+import { resolve } from "pathe";
 import { baseBuildConfig, type BaseBuildConfig } from "../config.ts";
-import { getChunkName, libChunkName, libChunksGroup, NODE_MODULES_RE } from "../chunks.ts";
+import { getChunkName, libChunksGroup, libManualChunks } from "../chunks.ts";
 import { baseBuildPlugins, withBuildPlugins } from "../plugins.ts";
 import { assetUrls } from "../plugins/asset-urls.ts";
 import { builtinExternals } from "../plugins/builtins.ts";
+import { serviceSourcemap } from "../plugins/service-sourcemap.ts";
 import { excludeSourcemapSources } from "../plugins/sourcemap.ts";
 
 import type { RolldownConfig, RollupConfig } from "nitro/types";
@@ -19,12 +21,19 @@ export const getBundlerConfig = async (
 }> => {
   const nitro = ctx.nitro!;
   const base = await baseBuildConfig(nitro);
-  const nitroPlugins = (await baseBuildPlugins(nitro, base)).filter(Boolean) as RollupPlugin[];
+  const nitroPlugins = (await baseBuildPlugins(nitro, base)).filter(
+    // Vitest externalizes dependencies itself and cannot load the `file://` ids of `nitro:externals` (#5109)
+    (plugin) => plugin && !(ctx._isVitest && plugin.name === "nitro:externals")
+  ) as RollupPlugin[];
   // Emitted files are read from the filesystem, which worker runtimes do not have.
   // Not in dev: the module runner evaluates modules from their original location.
   // `build.emitAssets` is enabled for them (`env.ts`): other assets are still dropped
   if (nitro.options.node && !nitro.options.dev) {
     nitroPlugins.push(await assetUrls(nitro, { dropOtherAssets: true }));
+  }
+
+  if (nitro.options.sourcemap && !nitro.options.dev) {
+    nitroPlugins.push(serviceSourcemap(resolve(nitro.options.buildDir, "vite/services")));
   }
 
   const commonConfig = {
@@ -100,11 +109,7 @@ export const getBundlerConfig = async (
           generatedCode: {
             constBindings: true,
           },
-          manualChunks(id: string) {
-            if (NODE_MODULES_RE.test(id)) {
-              return libChunkName(id);
-            }
-          },
+          manualChunks: libManualChunks,
         },
       } satisfies RollupConfig,
       nitro.options.rolldownConfig as RollupConfig, // Added for backward compatibility
@@ -112,7 +117,7 @@ export const getBundlerConfig = async (
       {
         ...commonConfig,
         plugins: await withBuildPlugins(nitro, [
-          inject(base.env.inject),
+          ...(Object.keys(base.env.inject).length > 0 ? [inject(base.env.inject)] : []),
           alias({ entries: base.aliases }),
           ...nitroPlugins,
         ]),

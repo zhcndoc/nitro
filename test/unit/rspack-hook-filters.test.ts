@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { resolve } from "pathe";
-import { matchFilter, unsupportedHooks } from "../../src/build/rspack/_hooks.ts";
+import { matchFilter } from "../../src/build/_hook-filter.ts";
+import { unsupportedHooks } from "../../src/build/rspack/_hooks.ts";
 
 describe("rspack: hook filters", () => {
   it("matches `id` strings as globs (like Rollup)", () => {
@@ -36,5 +37,16 @@ describe("rspack: unsupported hooks", () => {
     };
     expect(unsupportedHooks(plugin as any)).toEqual(["augmentChunkHash", "resolveDynamicImport"]);
     expect(unsupportedHooks({ name: "test", api: () => {} } as any)).toEqual([]);
+  });
+
+  it("ignores unplugin's `*Include` helpers (applied by the wrapped `load`/`transform`)", () => {
+    const plugin = {
+      name: "unplugin",
+      load: () => {},
+      loadInclude: () => true,
+      transform: () => {},
+      transformInclude: () => true,
+    };
+    expect(unsupportedHooks(plugin as any)).toEqual([]);
   });
 });

@@ -1,9 +1,9 @@
 import { promises as fsp } from "node:fs";
-import createEtag from "etag";
 import { glob } from "tinyglobby";
 import mime from "mime";
 import type { Nitro } from "nitro/types";
 import { resolve } from "pathe";
+import { getFileEtag } from "../../utils/etag.ts";
 
 interface ResolvedAsset {
   fsPath: string;
@@ -46,8 +46,14 @@ export default function serverAssets(nitro: Nitro) {
           if (type.startsWith("text")) {
             type += "; charset=utf-8";
           }
-          const etag = createEtag(await fsp.readFile(fsPath));
-          const mtime = await fsp.stat(fsPath).then((s) => s.mtime.toJSON());
+          const etag = await getFileEtag(fsPath);
+          const { assetsMtime } = nitro.options;
+          const mtime =
+            assetsMtime === false
+              ? undefined
+              : assetsMtime instanceof Date
+                ? assetsMtime.toJSON()
+                : await fsp.stat(fsPath).then((s) => s.mtime.toJSON());
           assets[id].meta = { type, etag, mtime };
         }
       }

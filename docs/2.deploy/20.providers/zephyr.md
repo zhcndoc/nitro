@@ -16,7 +16,11 @@ Zephyr 与大多数 Nitro 部署提供商有所不同。它不是直接面向单
 
 Zephyr 支持 BYOC（自带云）模式。在 Zephyr 的架构中，控制平面由 Zephyr 管理，而数据平面（工作进程和存储）则运行在你的云账户中。
 
-这使你可以在使用任何受支持的 Zephyr 云集成的服务的同时，保持 Zephyr 的部署工作流程。有关当前支持的提供商列表，请参阅 [Zephyr BYOC 文档](https://docs.zephyr-cloud.io/features/byoc)。
+当前支持的提供商列表请参阅 [Zephyr BYOC 文档](https://docs.zephyr-cloud.io/cloud)。
+
+::important
+目前，部署 Nitro 服务器仅支持 Zephyr 默认的托管式 Cloudflare 集成。最新支持情况请参阅 [Zephyr Nitro 文档](https://docs.zephyr-cloud.io/meta-frameworks/nitro)。
+::
 
 ## 使用 Nitro CLI 部署
 
@@ -62,7 +66,7 @@ ZEPHYR   https://my-app.zephyrcloud.app
 
 ## CI 认证
 
-Zephyr 要求非交互式部署使用 API 令牌。下面的示例使用更简单的个人令牌设置，将 `ZE_SECRET_TOKEN` 与 `zephyr.deployOnBuild` 配合使用。
+Zephyr 的非交互式部署需要令牌。请在 Zephyr Cloud 的 **Settings → Tokens → CI Tokens** 下创建组织级 [CI 令牌](https://docs.zephyr-cloud.io/features/ci-tokens)，在 CI 平台中将其保存为名为 `ZEPHYR_CI_TOKEN` 的密钥，再通过 `ZE_CI_TOKEN` 环境变量传入。下面的示例将它与 `zephyr.deployOnBuild` 结合使用。
 
 ```yaml [.github/workflows/deploy.yml]
 name: Deploy with Zephyr
@@ -75,17 +79,21 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     env:
-      ZE_SECRET_TOKEN: ${{ secrets.ZEPHYR_AUTH_TOKEN }}
+      ZE_CI_TOKEN: ${{ secrets.ZEPHYR_CI_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: "24"
       - run: npm ci
       - run: npm run build
 ```
 
-对于更高级的 CI/CD 设置，Zephyr 还记录了使用 `ZE_SERVER_TOKEN` 的组织级服务器令牌认证。请参阅 [Zephyr CI/CD 服务器令牌文档](https://docs.zephyr-cloud.io/features/ci-cd-server-token)。
+GitHub Actions、GitLab CI/CD 和 EAS Build 均支持 CI 令牌。在 GitHub 和 GitLab 上，部署归属于触发流水线的人员，该人员需要[关联 Git 提供商账号](https://docs.zephyr-cloud.io/features/git-providers)。由机器人（例如 Renovate）触发的运行由 CI 令牌的创建者授权，创建者必须是 Zephyr 组织的活跃成员。在 EAS Build 上，部署归属于提交的作者或提交者邮箱，该邮箱也必须属于活跃成员。
+
+::note
+个人令牌（`ZE_SECRET_TOKEN`）和服务器令牌（`ZE_SERVER_TOKEN`）仍然可用，但 Zephyr 计划逐步停止将它们用于部署。`ZE_SECRET_TOKEN` 的优先级高于 `ZE_CI_TOKEN`，因此请在[迁移到 CI 令牌](https://docs.zephyr-cloud.io/migrations/ci-token-migration)时将其移除。
+::
 
 ## 选项
 

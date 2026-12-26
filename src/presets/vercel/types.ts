@@ -128,6 +128,22 @@ export interface VercelServerlessFunctionConfig {
    */
   experimentalTriggers?: VercelFunctionTrigger[];
 
+  /**
+   * Glob pattern(s) of files to remove from the function, matched against the built function
+   * output (`index.mjs`, `_chunks/`, `node_modules/`, ...), not source paths
+   * (e.g. `node_modules/sharp/**`). Patterns starting with `!` keep the files they match, and a
+   * pattern that names a directory removes all of it. The function handler cannot be removed.
+   *
+   * Symlinks are not followed: a pattern that matches a symlink removes the link only.
+   * Dependencies with multiple versions in the bundle are stored in `node_modules/.nf3/<name>@<version>/`.
+   * Removing a dependency doesn't remove the dependencies only it imports.
+   *
+   * Make sure the function never loads an excluded file at runtime.
+   *
+   * Nitro applies it at build time. It is not written to `.vc-config.json`.
+   */
+  excludeFiles?: string | string[];
+
   [key: string]: unknown;
 }
 
@@ -145,6 +161,17 @@ export type VercelFunctionTrigger =
 
 export interface VercelOptions {
   config?: VercelBuildConfigV3;
+
+  /**
+   * Serve the static `404.html` (prerendered or from the public directory) for requests that do not
+   * match a file, a route or a route rule, instead of invoking the server fallback function.
+   *
+   * Middleware does not run for these requests, and dynamic pages of a renderer have to be listed
+   * in `ssrRoutes`. Ignored with a server entry or when there is no `404.html`.
+   *
+   * @default false
+   */
+  staticNotFound?: boolean;
 
   /**
    * If you have enabled skew protection in the Vercel dashboard, it will

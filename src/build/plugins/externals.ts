@@ -2,14 +2,16 @@ import type { Plugin, RenderedChunk } from "rollup";
 import type { PackageJson } from "pkg-types";
 import type { ExternalsTraceOptions, TracedLayout } from "nf3";
 
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { builtinModules, createRequire } from "node:module";
+import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, normalize, relative } from "pathe";
 import MagicString from "magic-string";
-import { resolveModulePath } from "exsolve";
+import { getPackageScope, resolveModulePath } from "exsolve";
 import consola from "consola";
 
 import { escapeRegExp, toPathRegExp } from "../../utils/regex.ts";
+import { isNodeBuiltin } from "./builtins.ts";
 import { NodeNativePackages, NonBundleablePackages, FullTracePackages } from "nf3/db";
 
 export type ExternalsOptions = {
@@ -74,6 +76,8 @@ export function externals(opts: ExternalsOptions): Plugin {
   // during resolution, never wholesale (see `resolveTraceDeps`).
   const forcedTraceIncludes = new Set<string>(resolved?.traceInclude);
 
+  const nodeImports = new Map<string, boolean>();
+
   if (opts.trace && !resolved?.includePattern) {
     return {
       name: PLUGIN_NAME,
@@ -87,7 +91,7 @@ export function externals(opts: ExternalsOptions): Plugin {
       filter: { id: { exclude, include } },
       async handler(id, importer, rOpts) {
         // Externalize built-in modules with normalized prefix
-        if (builtinModules.includes(id)) {
+        if (isNodeBuiltin(id)) {
           return {
             resolvedBy: PLUGIN_NAME,
             external: true,
@@ -104,7 +108,8 @@ export function externals(opts: ExternalsOptions): Plugin {
         }
 
         // Resolve by other resolvers
-        let resolved = await this.resolve(id, importer, rOpts);
+        const rawResolved = await this.resolve(id, importer, rOpts);
+        let resolved = rawResolved;
 
         // Skip rolldown-plugin-commonjs resolver for externals
         const cjsResolved = resolved?.meta?.commonjs?.resolved;
@@ -177,14 +182,23 @@ export function externals(opts: ExternalsOptions): Plugin {
           };
         }
 
+        // Bundle files Node.js cannot import natively
+        if (isAbsolute(resolvedPath) && !isNodeImport(resolvedPath, nodeImports)) {
+          return rawResolved;
+        }
+
+        // `require()` does not accept URLs (Rollup has no `kind`: its CommonJS plugin emits imports)
+        const isRequire = (rOpts as { kind?: string }).kind === "require-call";
+
         // Resolve as absolute path external
         return {
           ...resolved,
           resolvedBy: PLUGIN_NAME,
           external: true,
-          id: isAbsolute(resolvedPath)
-            ? pathToFileURL(resolvedPath).href // windows compat
-            : resolvedPath,
+          id:
+            isAbsolute(resolvedPath) && !isRequire
+              ? pathToFileURL(resolvedPath).href // windows compat
+              : resolvedPath,
         };
       },
     },
@@ -255,37 +269,41 @@ export function externals(opts: ExternalsOptions): Plugin {
         );
       },
     },
-    renderChunk(code, chunk, outputOpts, meta) {
-      if (tracedIds.size === 0 || !code.includes(TRACED_ID_PREFIX)) {
-        return;
-      }
-      const outDir = outputOpts.dir || (opts.trace && opts.trace.outDir) || opts.rootDir;
-      const s = new MagicString(code);
-      let helperFileName: string | undefined;
-      for (const match of code.matchAll(TRACED_ID_RE)) {
-        const traced = tracedIds.get(match[0]);
-        if (!traced) {
-          continue;
+    // Rollup has no `renderChunk` filters (the handler checks the code too)
+    renderChunk: {
+      filter: { code: TRACED_ID_PREFIX },
+      handler(code, chunk, outputOpts, meta) {
+        if (tracedIds.size === 0 || !code.includes(TRACED_ID_PREFIX)) {
+          return;
         }
-        const fileName = isRequireCall(code, match.index)
-          ? (helperFileName ??= requireHelperFileName(chunk, meta?.chunks))
-          : chunk.fileName;
-        s.update(
-          match.index,
-          match.index + match[0].length,
-          renderTracedId(traced, { layout: tracedLayout, outDir, fileName })
-        );
-      }
-      if (!s.hasChanged()) {
-        return;
-      }
-      return {
-        code: s.toString(),
-        map: outputOpts.sourcemap
-          ? s.generateMap({ hires: "boundary", source: chunk.fileName }).toString()
-          : undefined,
-      };
-    },
+        const outDir = outputOpts.dir || (opts.trace && opts.trace.outDir) || opts.rootDir;
+        const s = new MagicString(code);
+        let helperFileName: string | undefined;
+        for (const match of code.matchAll(TRACED_ID_RE)) {
+          const traced = tracedIds.get(match[0]);
+          if (!traced) {
+            continue;
+          }
+          const fileName = isRequireCall(code, match.index)
+            ? (helperFileName ??= requireHelperFileName(chunk, meta?.chunks))
+            : chunk.fileName;
+          s.update(
+            match.index,
+            match.index + match[0].length,
+            renderTracedId(traced, { layout: tracedLayout, outDir, fileName })
+          );
+        }
+        if (!s.hasChanged()) {
+          return;
+        }
+        return {
+          code: s.toString(),
+          map: outputOpts.sourcemap
+            ? s.generateMap({ hires: "boundary", source: chunk.fileName }).toString()
+            : undefined,
+        };
+      },
+    } as Plugin["renderChunk"],
   };
 }
 
@@ -516,4 +534,45 @@ function flattenExports(
     }
     return typeof value === "object" ? flattenExports(value, _subPath) : [];
   });
+}
+
+const ESM_SYNTAX_RE =
+  /(?:[\s;]|^)(?:import[\s\w*,{}]*from|import\s*["'*{]|export\b\s*(?:[*{]|default|class|type|function|const|var|let|async function)|import\.meta\b)/m;
+
+const CJS_SYNTAX_RE = /\bmodule\.exports\b|\bexports\.\w|\brequire\s*\(/;
+
+/**
+ * Whether Node.js can import a resolved file natively (cached by path).
+ *
+ * A `.js` file with ESM syntax outside of a `"type": "module"` scope is written for
+ * bundlers (e.g. `dayjs/esm`, with extensionless relative imports) and must be bundled.
+ * Files with CommonJS syntax are left to Node.js.
+ */
+function isNodeImport(path: string, cache: Map<string, boolean>): boolean {
+  if (!path.endsWith(".js")) {
+    return true;
+  }
+  let result = cache.get(path);
+  if (result === undefined) {
+    result = isModuleScope(path);
+    if (!result) {
+      let code = "";
+      try {
+        code = readFileSync(path, "utf8");
+      } catch {
+        /* ignore */
+      }
+      result = !ESM_SYNTAX_RE.test(code) || CJS_SYNTAX_RE.test(code);
+    }
+    cache.set(path, result);
+  }
+  return result;
+}
+
+function isModuleScope(path: string): boolean {
+  try {
+    return getPackageScope(path)?.type === "module";
+  } catch {
+    return false;
+  }
 }

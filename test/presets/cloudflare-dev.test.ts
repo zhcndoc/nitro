@@ -26,7 +26,7 @@ const skipNitroDev =
 for (const mode of ["nitro", "vite", "build", "vite-build"] as const) {
   if (mode === "nitro" && skipNitroDev) continue;
   describe(`cloudflare bindings: ${mode}`, { concurrent: false }, () => {
-    let fetchPath: (path: string) => Promise<Response>;
+    let fetchPath: (path: string, init?: RequestInit) => Promise<Response>;
     let serverURL: string | undefined;
     let reload: (() => Promise<void>) | undefined;
     let close: () => Promise<void>;
@@ -53,7 +53,13 @@ for (const mode of ["nitro", "vite", "build", "vite-build"] as const) {
         await ready;
         bundlerWarnings = consoleWarn.mock.calls.map((args) => String(args[0]));
         consoleWarn.mockRestore();
-        fetchPath = async (path) => server.fetch(new Request(new URL(path, "http://localhost")));
+        // Requests from the loopback interface (the `/_nitro/tasks` routes only accept local requests)
+        fetchPath = async (path, init) =>
+          server.fetch(
+            Object.assign(new Request(new URL(path, "http://localhost"), init), {
+              ip: "127.0.0.1",
+            })
+          );
         reload = async () => {
           await nitro.hooks.callHook("dev:reload");
         };
@@ -62,7 +68,7 @@ for (const mode of ["nitro", "vite", "build", "vite-build"] as const) {
         close = () => server.close();
         await server.listen(0);
         serverURL = server.resolvedUrls!.local[0];
-        fetchPath = (path) => fetch(new URL(path, serverURL));
+        fetchPath = (path, init) => fetch(new URL(path, serverURL), init);
       } else {
         let serverDir: string;
         if (mode === "vite-build") {
@@ -115,7 +121,8 @@ for (const mode of ["nitro", "vite", "build", "vite-build"] as const) {
           await mf.dispose();
           await closeNitro();
         };
-        fetchPath = async (path) => mf.dispatchFetch(new URL(path, "http://localhost")) as any;
+        fetchPath = async (path, init) =>
+          mf.dispatchFetch(new URL(path, "http://localhost"), init as any) as any;
       }
     }, 60_000);
 
@@ -162,6 +169,16 @@ for (const mode of ["nitro", "vite", "build", "vite-build"] as const) {
         await expect.poll(body, reloadPoll).toContain("<h1>cloudflare-dev</h1>");
       }
     });
+
+    it.runIf(mode === "nitro" || mode === "vite")(
+      "runs dev tasks with the cloudflare context",
+      async () => {
+        const response = await fetchPath("/_nitro/tasks/env", { method: "POST" });
+        const body = await response.text();
+        expect(response.status, body).toBe(200);
+        expect(JSON.parse(body)).toEqual({ result: { variable: "configured" } });
+      }
+    );
 
     it.runIf(mode === "nitro")("keeps binding state across reloads", async () => {
       await reload!();

@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 import { defu } from "defu";
 import mime from "mime";
 import { isCaseInsensitiveFS, writeFile, prettyPath } from "../utils/fs.ts";
-import type { Nitro, NormalizedRouteRules, PrerenderRoute, PublicAssetDir } from "nitro/types";
+import type { Nitro, NormalizedRouteRules, PrerenderRoute } from "nitro/types";
 import { join, relative, resolve } from "pathe";
 import { createRouter, addRoute, findAllRoutes } from "rou3";
 import { decodePath, joinURL, withBase, withoutBase, withTrailingSlash } from "ufo";
@@ -13,15 +13,20 @@ import { viteDepPaths } from "../build/vite/_import.ts";
 import { createNitro } from "../nitro.ts";
 import { compressPublicAssets } from "../utils/compress.ts";
 import { runParallel } from "../utils/parallel.ts";
-import { extractLinks, formatPrerenderRoute, matchesIgnorePattern } from "./utils.ts";
+import {
+  clearLinkParents,
+  extractLinks,
+  formatPrerenderRoute,
+  getLinkParents,
+  matchesIgnorePattern,
+} from "./utils.ts";
 import { getPrerenderMeta } from "./_meta.ts";
 import { scanUnprefixedPublicAssets } from "../build/assets.ts";
-import { toRequest } from "h3";
+import { isPrefixedPublicAssetDir } from "../config/resolvers/assets.ts";
+import { toRequest, type HTTPError } from "h3";
 import { EnvServer } from "env-runner";
 
 const JsonSigRx = /^\s*["[{]|^\s*-?\d{1,16}(\.\d{1,17})?([Ee][+-]?\d+)?\s*$/; // From unjs/destr
-
-// const linkParents = new Map<string, Set<string>>();
 
 export async function prerender(nitro: Nitro) {
   if (nitro.options.noPublicDir) {
@@ -122,10 +127,7 @@ export async function prerender(nitro: Nitro) {
   const outputKey = (filePath: string) => (caseInsensitiveFS ? filePath.toLowerCase() : filePath);
 
   const publicAssetBases: string[] = nitro.options.publicAssets
-    .filter(
-      (a): a is PublicAssetDir & { baseURL: string } =>
-        !!a.baseURL && a.baseURL !== "/" && !a.fallthrough
-    )
+    .filter(isPrefixedPublicAssetDir)
     .map((a) => withTrailingSlash(a.baseURL));
 
   for (const route of routes) {
@@ -305,6 +307,7 @@ export async function prerender(nitro: Nitro) {
 
     // After hook to allow ignoring in `prerender:generate` hook
     if (_route.error) {
+      _route.linkedFrom = getLinkParents(_route.route);
       failedRoutes.add(_route);
     }
 
@@ -376,12 +379,42 @@ export async function prerender(nitro: Nitro) {
       : `Prerendering ${routes.size} routes`
   );
 
-  await runParallel(routes, generateRoute, {
+  clearLinkParents();
+
+  // A route whose generation throws (e.g. in a `prerender:generate` hook) is never
+  // written, so report it as failed instead of only logging the error (#5033)
+  const generateRouteOrFail = async (route: string) => {
+    const start = Date.now();
+    try {
+      return await generateRoute(route);
+    } catch (error) {
+      const _route: PrerenderRoute = {
+        route: safeDecodeURI(route),
+        generateTimeMS: Date.now() - start,
+        error: {
+          status: (error as Partial<HTTPError>)?.status,
+          statusText: (error as Partial<HTTPError>)?.statusText,
+          message: error instanceof Error ? error.message : String(error),
+        },
+      };
+      _route.linkedFrom = getLinkParents(_route.route);
+      failedRoutes.add(_route);
+      nitro.logger.log(formatPrerenderRoute(_route));
+      throw error;
+    }
+  };
+
+  await runParallel(routes, generateRouteOrFail, {
     concurrency: nitro.options.prerender.concurrency || 1,
     interval: nitro.options.prerender.interval,
   });
 
   await prerenderer.close();
+
+  // A route can fail before the pages linking to it are crawled, so refresh afterwards.
+  for (const route of failedRoutes) {
+    route.linkedFrom = getLinkParents(route.route);
+  }
 
   await nitro.hooks.callHook("prerender:done", {
     prerenderedRoutes: nitro._prerenderedRoutes,
@@ -403,7 +436,9 @@ export async function prerender(nitro: Nitro) {
   );
   if (nitro.options.prerender.failOnError && fatalRoutes.size > 0) {
     logPrerenderErrors(nitro, fatalRoutes);
-    throw new Error("Exiting due to prerender errors.");
+    throw new Error("Exiting due to prerender errors.", {
+      cause: `${fatalRoutes.size} route(s) failed to prerender:\n${formatFailedRoutes(fatalRoutes)}\n\nFix the routes above, add them to \`prerender.ignore\`, add their status codes to \`prerender.ignoreStatusCodes\`, or set \`prerender.failOnError\` to \`false\` to continue the build.`,
+    });
   }
 
   const prerenderTimeInMs = Date.now() - prerenderStartTime;
@@ -489,6 +524,25 @@ function missingRendererHint(nitro: Nitro): string {
   return " No `renderer` is configured. Check that the app has a route or renderer able to serve the prerendered routes.";
 }
 
+function safeDecodeURI(route: string): string {
+  try {
+    return decodeURI(route);
+  } catch {
+    return route;
+  }
+}
+
 function hashContents(data: Buffer): string {
   return createHash("sha256").update(data).digest("hex");
+}
+
+function formatFailedRoutes(failedRoutes: Set<PrerenderRoute>) {
+  return [...failedRoutes]
+    .map((route) => {
+      const status = route.error
+        ? [route.error.status, route.error.statusText].filter(Boolean).join(" ")
+        : "";
+      return `  - ${route.route}${status ? ` (${status})` : ""}`;
+    })
+    .join("\n");
 }

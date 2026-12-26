@@ -7,6 +7,7 @@ import type { Socket } from "node:net";
 import { IncomingMessage, ServerResponse } from "node:http";
 import type { Http2ServerResponse } from "node:http2";
 import { statSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { NodeRequest, sendNodeResponse } from "srvx/node";
 import { createViteHotChannel } from "env-runner/vite";
 import { isAbsolute, join, relative } from "pathe";
@@ -14,12 +15,16 @@ import { debounce } from "perfect-debounce";
 import { withBase, withoutBase } from "ufo";
 import { withDevErrorRecovery } from "../../dev/_error-recovery.ts";
 import { DevReloadSignal } from "../../dev/_reload-signal.ts";
+import { parseWasmModuleImport } from "../../dev/workerd-wasm.ts";
 import { writeDevBuildInfo } from "../info.ts";
 import { rescanHandlers, watchScanDirs } from "./_scan-watch.ts";
 import { importVite, _resolveFromPath, type ViteImportOptions } from "./_import.ts";
 import { _isWorkerdRunner } from "./env.ts";
 import { setupDevPageTemplate } from "./_page-template-dev.ts";
 import { ASSET_EXT_RE } from "../../utils/regex.ts";
+import { isViteRoute } from "./_middleware-route.ts";
+import { matchNitroRoute } from "../../routing.ts";
+import { checkNodeRequest, checkNodeUpgrade } from "../../dev/access/_server.ts";
 
 // https://vite.dev/guide/api-environment-runtimes.html#modulerunner
 
@@ -37,6 +42,7 @@ type NitroDevRequest = IncomingMessage & {
   _nitroHandled?: boolean;
   _nitroAssetCheck?: boolean;
   _nitroDevRoute?: boolean;
+  _nitroURL?: string;
 };
 
 export interface DevServer extends RunnerRPCHooks {
@@ -134,6 +140,12 @@ function _defineFetchableDevEnvironment({
       if (this.#workerd && WORKERD_BUILTIN_RE.test(id)) {
         return { externalize: id, type: "builtin" };
       }
+      const wasmURL = this.#workerd && parseWasmModuleImport(id);
+      if (wasmURL) {
+        // workerd caches modules by URL
+        const { mtimeMs } = statSync(fileURLToPath(wasmURL));
+        return { externalize: `${wasmURL}&t=${mtimeMs}`, type: "module" };
+      }
       return super.fetchModule(id, importer, options);
     }
 
@@ -170,11 +182,22 @@ export async function configureViteDevServer(ctx: NitroPluginContext, server: Vi
 
   const viteBase = server.config.base || "/";
 
+  // Requests Nitro answers go through the access guard. Protection is opt-in when Vite is
+  // embedded in another server (middleware mode)
+  const access = ctx.devApp!.access;
+  const accessMode = server.config.server.middlewareMode ? "embedded" : "listener";
+  access.start();
+
   // One reload state per server: inline plugins (and their dev app) are reused on
   // `server.restart()`, which creates the new server before it closes the old one. Closing it
   // answers waiting error pages, which would otherwise hold a middleware mode host server open.
   const reloadSignal = new DevReloadSignal();
   ctx.devApp!.reloadSignal = reloadSignal;
+
+  // `nitro.routing.hasRoute`: dev app routes too, never what Vite serves itself
+  nitro._devHasRoute = (method, url) =>
+    !isViteRoute(server, url) &&
+    (matchNitroRoute(nitro, method, url).explicit || ctx.devApp!.hasRoute(method, url));
 
   // Page template, compiled into the renderer template module
   const pageTemplate = setupDevPageTemplate(ctx, server, nitroEnv);
@@ -200,17 +223,24 @@ export async function configureViteDevServer(ctx: NitroPluginContext, server: Vi
   );
   if (websocket || wsProxy) {
     const viteHmrBase = _getViteHmrBase(server);
-    server.httpServer?.on("upgrade", (req, socket, head) => {
+    server.httpServer?.on("upgrade", async (req, socket, head) => {
       // Vite HMR WebSocket connection. Other `vite-*` upgrades (e.g. the HMR socket of a proxied
       // upstream Vite on another path) are never claimed by Vite and must reach Nitro.
       if (viteHmrBase && _isViteHmrUpgrade(req, viteHmrBase)) {
         return;
       }
-      if (ctx.devApp?.proxyUpgrade(req, socket as Socket, head)) {
-        return;
-      }
-      if (websocket) {
-        nitroEnv.devServer.upgrade?.({ node: { req, socket, head } });
+      try {
+        if (!(await checkNodeUpgrade(access, req, socket, accessMode))) {
+          return;
+        }
+        if (ctx.devApp?.proxyUpgrade(req, socket as Socket, head)) {
+          return;
+        }
+        if (websocket) {
+          await nitroEnv.devServer.upgrade?.({ node: { req, socket, head } });
+        }
+      } catch {
+        socket.destroy();
       }
     });
   }
@@ -258,22 +288,20 @@ export async function configureViteDevServer(ctx: NitroPluginContext, server: Vi
     next: (error?: unknown) => void
   ) => {
     // Skip for vite internal requests or if already handled
-    if (
-      !nodeReq.url ||
-      /^\/@(?:vite|fs|id)\//.test(withoutBase(nodeReq.url, viteBase)) ||
-      nodeReq._nitroHandled ||
-      server.middlewares.stack.some((mw) => matchesMiddlewareRoute(mw.route, nodeReq.url!))
-    ) {
+    if (!nodeReq.url || nodeReq._nitroHandled || isViteRoute(server, nodeReq.url)) {
       return next();
     }
     nodeReq._nitroHandled = true;
 
-    const baseURL = nitro.options.baseURL || "/";
-    const originalURL = nodeReq.url;
-    if (baseURL !== "/") {
-      nodeReq.url = withBase(nodeReq.url, baseURL);
-    }
+    const viteURL = nodeReq.url;
+    nodeReq.url = withBase(nodeReq._nitroURL || nodeReq.url, nitro.options.baseURL || "/");
     try {
+      // Only trusted clients reach what Nitro answers
+      const refused = await checkNodeRequest(access, nodeReq, nodeRes, accessMode);
+      if (refused) {
+        return await sendNodeResponse(nodeRes, refused);
+      }
+
       // Create web API compat request
       const req = new NodeRequest({ req: nodeReq, res: nodeRes });
 
@@ -320,14 +348,9 @@ export async function configureViteDevServer(ctx: NitroPluginContext, server: Vi
       if (_isResponseDestroyed(nodeRes)) return;
       return next(error);
     } finally {
-      if (baseURL !== "/") {
-        nodeReq.url = originalURL;
-      }
+      nodeReq.url = viteURL;
     }
   };
-
-  const isCatchAllRoute = (route: string) =>
-    route === "/**" || route.startsWith("/**:") || /^\/:\w+\(\.\*\)$/.test(route);
 
   // Only a scanned user route file catch-all is transparent; the SSR renderer, a custom server
   // entry and `routes:`/`handlers:` registrations are opaque (see .agents/vite-dev.md §2).
@@ -341,37 +364,31 @@ export async function configureViteDevServer(ctx: NitroPluginContext, server: Vi
     res: ServerResponse,
     next: (error?: unknown) => void
   ) => {
+    // Vite's base middleware strips `base` from `req.url` before the post middleware runs.
+    req._nitroURL = req.url;
+
     // Vite-internal prefixes (/@vite/client, /__vue-router/auto-routes, ...) are never Nitro's.
     if (/^\/(?:__|@)/.test(withoutBase(req.url!, viteBase))) {
       return next();
     }
 
-    // `nitro.routing.routes` always includes the SSR catch-all `/**` in SSR apps, so an explicit
-    // user route must be told apart from the catch-all. A root-level user catch-all
-    // (`routes/[...].ts` -> `/**`, `routes/[...slug].ts` -> `/:slug(.*)`) is as authoritative as the
-    // SSR `/**` and must not swallow Vite asset serves either, so both forms count as catch-all;
-    // prefixed splat routes (`/api/photos/**`) are deterministic user routes and stay explicit.
-    const pathname = new URL(withBase(req.url!, nitro.options.baseURL), "http://localhost")
-      .pathname;
-    let match = nitro.routing.routes.match(req.method || "", pathname);
-    // Mirrors the runtime: `HEAD` is served by the `GET` route unless a `HEAD` route matches
-    if (req.method === "HEAD" && !(match && !Array.isArray(match) && match.method)) {
-      match = nitro.routing.routes.match("GET", pathname);
+    const { handlers: matchedHandlers, explicit } = matchNitroRoute(
+      nitro,
+      req.method || "",
+      req.url!
+    );
+
+    // An explicit user route is a deterministic match and always wins, regardless of how the
+    // browser tags the request (#4108, #4241, #4252, #4270) — no heuristic may override it.
+    if (explicit) {
+      return nitroDevMiddleware(req, res, next);
     }
-    const matchedHandlers = match ? (Array.isArray(match) ? match : [match]) : [];
-    const isExplicitRoute = matchedHandlers.some((h) => h?.route && !isCatchAllRoute(h.route));
 
     // Explicit dev app routes (dev handlers, dev proxies and public asset dirs without
     // fallthrough) are explicit too; their response (even a 404) is final, since falling through
     // to the Nitro env would let the SSR catch-all answer an asset load (#4234).
-    if (!isExplicitRoute && ctx.devApp!.hasRoute(req.method || "", pathname)) {
+    if (ctx.devApp!.hasRoute(req.method || "", req.url!)) {
       req._nitroDevRoute = true;
-      return nitroDevMiddleware(req, res, next);
-    }
-
-    // An explicit user route is a deterministic match and always wins, regardless of how the
-    // browser tags the request (#4108, #4241, #4252, #4270) — no heuristic may override it.
-    if (isExplicitRoute) {
       return nitroDevMiddleware(req, res, next);
     }
 
@@ -463,22 +480,6 @@ export async function configureViteDevServer(ctx: NitroPluginContext, server: Vi
   return () => {
     server.middlewares.use(nitroDevMiddleware);
   };
-}
-
-/**
- * Whether a connect middleware mounted on `route` handles `url` (same matching as connect).
- */
-export function matchesMiddlewareRoute(route: string | undefined, url: string): boolean {
-  route = route?.replace(/\/$/, "").toLowerCase();
-  if (!route) {
-    return false;
-  }
-  const path = url.replace(/[?#].*$/, "").toLowerCase();
-  if (!path.startsWith(route)) {
-    return false;
-  }
-  const boundary = path[route.length];
-  return !boundary || boundary === "/" || boundary === ".";
 }
 
 // `Http2ServerResponse` (Vite with `server.https`) has no `destroyed`; its stream does.

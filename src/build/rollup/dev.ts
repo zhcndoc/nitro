@@ -1,7 +1,7 @@
 import type { Nitro, RollupConfig } from "nitro/types";
 import type { RollupOptions, RollupWatcher } from "rollup";
 import { defu } from "defu";
-import { basename, join } from "pathe";
+import { basename, join, resolve } from "pathe";
 import { debounce } from "perfect-debounce";
 import { scanHandlers } from "../../scan.ts";
 import { createWatcher } from "../../utils/watch.ts";
@@ -10,6 +10,7 @@ import { formatCompatibilityDate } from "compatx";
 import { importRollup } from "./_import.ts";
 
 export async function watchDev(nitro: Nitro, rollupConfig: RollupConfig) {
+  const entry = resolve(nitro.options.output.serverDir, "index.mjs");
   const rollup = await importRollup(nitro);
 
   let rollupWatcher: RollupWatcher;
@@ -30,11 +31,14 @@ export async function watchDev(nitro: Nitro, rollupConfig: RollupConfig) {
     join(dir, "middleware"),
     join(dir, "plugins"),
     join(dir, "modules"),
+    join(dir, "tasks"),
   ]);
 
   const watchReloadEvents = new Set(["add", "addDir", "unlink", "unlinkDir"]);
   const scanDirsWatcher = createWatcher(nitro, scanDirs, {
     ignoreInitial: true,
+    // A file removed and re-added within 100ms is reported as a `change` with `atomic`
+    atomic: false,
   }).on("all", (event, path, stat) => {
     if (watchReloadEvents.has(event)) {
       reload();
@@ -44,6 +48,7 @@ export async function watchDev(nitro: Nitro, rollupConfig: RollupConfig) {
   const serverEntryRe = /^server\.[mc]?[jt]sx?$/;
   const rootDirWatcher = createWatcher(nitro, nitro.options.rootDir, {
     ignoreInitial: true,
+    atomic: false,
     depth: 0,
   }).on("all", (event, path) => {
     if (watchReloadEvents.has(event) && serverEntryRe.test(basename(path))) {
@@ -89,7 +94,7 @@ export async function watchDev(nitro: Nitro, rollupConfig: RollupConfig) {
           if (nitro.options.logging.buildSuccess) {
             nitro.logger.success(`Server built`, start ? `in ${Date.now() - start}ms` : "");
           }
-          nitro.hooks.callHook("dev:reload");
+          nitro.hooks.callHook("dev:reload", { entry });
           break;
         }
         case "ERROR": {

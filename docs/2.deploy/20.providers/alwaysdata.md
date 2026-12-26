@@ -22,7 +22,7 @@
 
 1. 使用 `npm run build -- --preset alwaysdata` 在本地构建你的项目。
 
-2. 将[你的应用上传](https://help.alwaysdata.com/en/remote-access/)到你账户中的独立目录（例如 `$HOME/www/my-app`）。你可以使用任何你喜欢的协议（SSH/FTP/WebDAV…）来完成此操作。
+2. [上传应用](https://help.alwaysdata.com/en/docs/web-hosting/remote-access/)时，请在账号下为其单独创建目录（例如 `$HOME/www/my-app`）。您可以选择喜欢的协议（SSH、FTP、WebDAV 等）。
 
 3. 在管理面板中，为你的应用[创建一个新站点](https://admin.alwaysdata.com/site/add/)，并配置以下参数：
    - *地址*：`[account_name].alwaysdata.net`
@@ -35,9 +35,9 @@
      NITRO_PRESET=alwaysdata
      ```
 
-   - *Node.js 版本*：`默认版本`即可；建议选择不低于 `20.0.0` 的版本（你也可以[全局设置你的 Node.js 版本](https://help.alwaysdata.com/en/languages/nodejs/configuration/#supported-versions)）
+   - *Node.js 版本*：可以选择 `Default version`，请确保版本不低于 `20.0.0`（您也可以[全局设置 Node.js 版本](https://help.alwaysdata.com/en/docs/web-hosting/languages/nodejs/configuration/#supported-versions)）
    - *热重启*：`SIGHUP`
 
-   :read-more{title="获取有关 alwaysdata Node.js 站点类型的更多信息" to="https://help.alwaysdata.com/en/languages/nodejs"}
+   :read-more{title="详细了解 alwaysdata 的 Node.js 站点类型" to="https://help.alwaysdata.com/en/docs/web-hosting/languages/nodejs/"}
 
 4. 你的应用现在已在 `http(s)://[account_name].alwaysdata.net` 上线。

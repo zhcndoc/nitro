@@ -4,7 +4,7 @@ import type { Hooks } from "crossws";
 import type { IncomingMessage } from "node:http";
 import type { Socket } from "node:net";
 import { H3, toEventHandler, serveStatic, HTTPError } from "h3";
-import { joinURL, withoutBase } from "ufo";
+import { joinURL, withBase, withoutBase } from "ufo";
 import { addRoute, createRouter, findRoute } from "rou3";
 import mime from "mime";
 import { join, resolve, extname } from "pathe";
@@ -18,6 +18,8 @@ import { isLocalDevRequest } from "./_request.ts";
 import { createDevToolsJSONHandler, DEVTOOLS_JSON_ROUTE } from "./_devtools-json.ts";
 import { DevReloadSignal, DEV_RELOAD_ROUTE } from "./_reload-signal.ts";
 import { isCompressibleFile } from "../utils/compress.ts";
+import { ACCESS_ROUTE, DevAccess } from "./access/guard.ts";
+import { isPrefixedPublicAssetDir } from "../config/resolvers/assets.ts";
 
 import devErrorHandler, {
   defaultHandler as devErrorHandlerInternal,
@@ -29,12 +31,16 @@ export class NitroDevApp {
   fetch: (req: Request) => Response | Promise<Response>;
   /** Server reloads that open dev error pages wait for (see `withDevErrorRecovery`). */
   reloadSignal: DevReloadSignal = new DevReloadSignal();
+  /** Access guard: where Nitro takes a request, only trusted clients pass (see `access/guard.ts`). */
+  access: DevAccess;
 
   #wsProxies?: ReturnType<typeof createRouter<DevProxy>>;
   #routes = createRouter();
 
   constructor(nitro: Nitro, catchAllHandler?: HTTPHandler) {
     this.nitro = nitro;
+    this.access = new DevAccess(nitro);
+    nitro.hooks?.hook("close", () => this.access.close());
     const app = this.#createApp(catchAllHandler);
     this.fetch = app.fetch.bind(app);
   }
@@ -51,6 +57,9 @@ export class NitroDevApp {
         });
       },
     });
+
+    // Answered by the access guard, before the dev app
+    this.#addRoute("", joinURL(this.nitro.options.baseURL, ACCESS_ROUTE));
 
     // Open dev error pages wait on it to reload (registered first so no catch-all shadows it)
     const reloadRoute = joinURL(this.nitro.options.baseURL, DEV_RELOAD_ROUTE);
@@ -94,11 +103,8 @@ export class NitroDevApp {
     // Debugging endpoint to view vfs
     app.get("/_vfs/**", createVFSHandler(this.nitro));
 
-    // Restrict the dev task runner to local requests, mirroring the VFS viewer.
-    // The `/_nitro/tasks` routes are handled by the worker (via the catch-all)
-    // and execute server tasks with caller-supplied payload; without this gate
-    // they are reachable by any host that can reach the dev server, which binds
-    // all interfaces by default (`devServer.hostname` is unset).
+    // The `/_nitro/tasks` routes are handled by the worker (via the catch-all) and run server
+    // tasks: only for the local machine (the access guard checks it first)
     const assertLocalTaskRequest = (event: H3Event) => {
       if (!isLocalDevRequest(event)) {
         throw new HTTPError({ statusText: "Forbidden IP", status: 403 });
@@ -118,7 +124,7 @@ export class NitroDevApp {
           compress: this.nitro.options.compressPublicAssets,
         })
       );
-      if (!asset.fallthrough && asset.baseURL && asset.baseURL !== "/") {
+      if (isPrefixedPublicAssetDir(asset)) {
         this.#addRoute("", joinURL(assetBase, ":path+"));
       }
     }
@@ -148,11 +154,13 @@ export class NitroDevApp {
   }
 
   /**
-   * Whether `path` (including the Nitro `baseURL`) matches an explicit dev app route: a dev handler
-   * route, a dev proxy, or a public asset dir without fallthrough. Root catch-alls are excluded.
+   * Whether a request `url` (with or without the Nitro `baseURL`) matches an explicit dev app
+   * route: a dev handler route, a dev proxy, or a public asset dir without fallthrough. Root
+   * catch-alls are excluded. `HEAD` falls back to `GET` routes.
    */
-  hasRoute(method: string, path: string): boolean {
+  hasRoute(method: string, url: string): boolean {
     method = method.toUpperCase();
+    const path = new URL(withBase(url, this.nitro.options.baseURL), "http://localhost").pathname;
     return !!(
       findRoute(this.#routes, method, path) ||
       (method === "HEAD" && findRoute(this.#routes, "GET", path))

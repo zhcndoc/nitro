@@ -32,7 +32,7 @@
 
 ### 运行配置
 
-你可以使用 Nitro 配置中的 `firebase.appHosting` 选项自定义生成的 [App Hosting 输出包](https://firebase.google.com/docs/app-hosting/build-config)运行配置：
+您可以在 Nitro 配置中使用 `firebase.appHosting` 选项自定义生成的 [App Hosting 输出包](https://github.com/firebase/apphosting-adapters#app-hosting-output-bundle)的运行配置。
 
 ```ts [nitro.config.ts]
 import { defineConfig } from "nitro";

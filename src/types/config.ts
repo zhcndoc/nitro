@@ -24,6 +24,7 @@ import type {
   NitroErrorHandler,
   NitroEventHandler,
 } from "./handler.ts";
+import type { DevServerAccessControlOptions } from "./dev.ts";
 import type { NitroHooks } from "./hooks.ts";
 import type { NitroModuleInput } from "./module.ts";
 import type { Nitro, NitroFrameworkInfo } from "./nitro.ts";
@@ -56,6 +57,9 @@ export interface NitroOptions extends PresetOptions {
   _c12: ResolvedConfig<NitroConfig> | ConfigWatcher<NitroConfig>;
   _cli?: {
     command?: string;
+  };
+  _vite?: {
+    mode?: string;
   };
 
   /**
@@ -406,12 +410,6 @@ export interface NitroOptions extends PresetOptions {
      */
     entriesAwareLibChunks?: false;
     /**
-     * Allow env expansion in runtime config
-     *
-     * @see https://github.com/nitrojs/nitro/pull/2043
-     */
-    envExpansion?: boolean;
-    /**
      * Enable WebSocket upgrade support
      *
      * @deprecated Use `features.websocket` instead.
@@ -547,11 +545,24 @@ export interface NitroOptions extends PresetOptions {
    *
    * Generates gzip and brotli (and zstd when available)
    * variants of compressible assets larger than 1024 bytes. Pass an
-   * object to selectively enable/disable each encoding.
+   * object to selectively enable/disable each encoding and to set the
+   * brotli quality.
    *
    * @see https://nitro.build/config/assets#compresspublicassets
    */
   compressPublicAssets: boolean | CompressOptions;
+
+  /**
+   * Keep file modification times in the bundled public and server asset metadata.
+   *
+   * Set to `false` to leave them out, so the asset metadata stays the same between builds of the same source.
+   * The `serveStatic` handler then sends public assets without `Last-Modified` and revalidates them by `ETag`.
+   *
+   * Set to a `Date` to use it as the modification time of all assets instead.
+   *
+   * @see https://nitro.build/config/assets#assetsmtime
+   */
+  assetsMtime: boolean | Date;
 
   /**
    * Glob patterns to ignore when scanning directories.
@@ -625,6 +636,21 @@ export interface NitroOptions extends PresetOptions {
      * @see https://chromium.googlesource.com/devtools/devtools-frontend/+/main/docs/ecosystem/automatic_workspace_folders.md
      */
     devtoolsJson?: boolean;
+    /**
+     * Only answer the local machine and devices approved with `nitro approve`.
+     *
+     * Enabled for `nitro dev` and for Vite and Rsbuild dev servers that listen themselves (for the
+     * requests Nitro answers). Frameworks embedding Nitro in their own server (Vite or Rsbuild
+     * middleware mode, `createDevServer().fetch`) opt in with this option.
+     *
+     * `false` lets any client reach the app. The internal `/_nitro/**` and `/_vfs/**` routes stay
+     * local-only either way, and cross-site browser requests are still refused (except page
+     * navigations and `trustedOrigins`). `NITRO_DEV_ACCESS_CONTROL=false` has the same effect.
+     *
+     * @default true (`nitro dev`, Vite and Rsbuild dev servers), unset when embedded
+     * @see https://nitro.build/config/dev#devserveraccesscontrol
+     */
+    accessControl?: boolean | DevServerAccessControlOptions;
   };
 
   /**
@@ -1180,7 +1206,14 @@ export interface NitroConfig
    */
   defaultPreset?: PresetNameInput | NitroPreset;
 
-  extends?: string | string[] | NitroPreset;
+  /**
+   * Extend from other configs or presets.
+   *
+   * Accepts a path or preset name, an inline config, a function returning one, or an array of them.
+   *
+   * @see https://nitro.build/docs/configuration#extending-configs
+   */
+  extends?: string | NitroPreset | (string | NitroPreset)[];
   routeRules?: { [path: string]: RouteRuleConfig };
   rollupConfig?: Partial<RollupConfig>;
   compatibilityDate?: CompatibilityDateSpec;
@@ -1312,10 +1345,22 @@ export interface PublicAssetDir {
 export interface CompressOptions {
   /** Enable gzip pre-compression. */
   gzip?: boolean;
-  /** Enable brotli pre-compression. */
-  brotli?: boolean;
+  /** Enable brotli pre-compression. Pass an object to configure it. */
+  brotli?: boolean | BrotliCompressOptions;
   /** Enable zstd pre-compression. */
   zstd?: boolean;
+}
+
+/**
+ * Brotli pre-compression options.
+ */
+export interface BrotliCompressOptions {
+  /**
+   * Brotli quality, from `0` to `11`. Higher values produce smaller files and take longer to build.
+   *
+   * @default 10
+   */
+  quality?: number;
 }
 
 /**
@@ -1523,7 +1568,6 @@ export type DatabaseConnectionConfigs = Record<DatabaseConnectionName, DatabaseC
 export interface NitroRuntimeConfig {
   nitro?: {
     envPrefix?: string;
-    envExpansion?: boolean;
     routeRules?: {
       [path: string]: RouteRuleConfig;
     };

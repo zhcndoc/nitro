@@ -78,6 +78,7 @@ export async function setupTest(
       "cloudflare-module-legacy",
       "cloudflare-pages",
       "netlify-edge",
+      "zephyr",
     ].includes(preset),
     isLambda: ["aws-lambda", "netlify-legacy"].includes(preset),
     rootDir: fixtureDir,
@@ -135,7 +136,7 @@ export async function setupTest(
   if (ctx.isDev) {
     // Setup development server
     const devServer = createDevServer(ctx.nitro);
-    const server = await devServer.listen({ port: 0 });
+    const server = await devServer.listen({ port: 0, hostname: "127.0.0.1" }).ready();
     ctx.server = {
       url: server.url!,
       close: () => server.close(),
@@ -309,6 +310,11 @@ export function testNitro(
     expect(headers["x-test"]).toBe("test");
   });
 
+  it("routed middleware receive the matched route params", async () => {
+    const { data } = await callHandler({ url: "/api/middleware-params/123" });
+    expect(data).toEqual({ middlewareParams: { id: "123" } });
+  });
+
   it("global middleware runs before cached (`swr`) route handlers", async () => {
     const url = "/rules/swr/middleware-order";
     // miss, then hits: the middleware must run each time, and the header it
@@ -392,6 +398,19 @@ export function testNitro(
     expect(apiStatus).toBe(200);
   });
 
+  it("matches router syntax in file names literally", async () => {
+    const { status, data } = await callHandler({ url: "/literal(v1)+" });
+    expect(status).toBe(200);
+    expect(data).toBe("literal");
+    expect((await callHandler({ url: "/literalv1" })).status).toBe(404);
+  });
+
+  it("serves HTTP requests to a path shared with a `.ws` route", async () => {
+    const { status, data } = await callHandler({ url: "/ws-shared" });
+    expect(status).toBe(200);
+    expect(data).toBe("http");
+  });
+
   it("Handle 404 not found", async () => {
     const res = await callHandler({ url: "/api/not-found" });
     expect(res.status).toBe(404);
@@ -462,36 +481,17 @@ export function testNitro(
   });
 
   it.runIf(ctx.nitro?.options.serveStatic)("handles custom Vary header", async () => {
-    let headers = (
-      await callHandler({
-        url: "/foo.css",
-        headers: { "Accept-Encoding": "gzip" },
-      })
-    ).headers;
-    if (headers["vary"]) {
-      expect(headers["vary"].includes("Origin")).toBeTruthy();
-      expect(headers["vary"].includes("Accept-Encoding")).toBeTruthy();
-    }
-
-    headers = (
-      await callHandler({
-        url: "/foo.css",
-        headers: { "Accept-Encoding": "" },
-      })
-    ).headers;
-    if (headers["vary"]) {
-      expect(headers["vary"]).toBe("Origin");
-    }
-
-    headers = (
-      await callHandler({
-        url: "/foo.js",
-        headers: { "Accept-Encoding": "gzip" },
-      })
-    ).headers;
-    if (headers["vary"]) {
-      expect(headers["vary"].includes("Origin")).toBeTruthy();
-      expect(headers["vary"].includes("Accept-Encoding")).toBeTruthy();
+    // These assets have no compressed copies, so their response does not depend on `Accept-Encoding`
+    for (const url of ["/foo.css", "/foo.js"]) {
+      for (const acceptEncoding of ["gzip", ""]) {
+        const { headers } = await callHandler({
+          url,
+          headers: { "Accept-Encoding": acceptEncoding },
+        });
+        if (headers["vary"]) {
+          expect(headers["vary"]).toBe("Origin");
+        }
+      }
     }
   });
 
@@ -609,12 +609,122 @@ export function testNitro(
       expect(headers["content-type"]).toBe("image/vnd.microsoft.icon");
     });
 
+    it("serve static asset with a percent sign in its name", async () => {
+      const { status, data } = await callHandler({ url: "/100%25.txt" });
+      expect(status).toBe(200);
+      expect(data).toContain("one hundred percent");
+      const nested = await callHandler({ url: "/space%20dir/one%20hundred%25.txt" });
+      expect(nested.status).toBe(200);
+      expect(nested.data).toContain("percent in a folder with an escape");
+    });
+
     it("serve static asset /build/test.txt", async () => {
       const { status, headers } = await callHandler({ url: "/build/test.txt" });
       expect(status).toBe(200);
-      expect(headers.etag).toBe('"7-vxGfAKTuGVGhpDZqQLqV60dnKPw"');
+      expect(headers.etag).toBe('"7~I4156aMOoaSji9eQRaJ6UwIW9LSWl97AkWQCjw46YrE"');
       expect(headers["content-type"]).toBe("text/plain; charset=utf-8");
     });
+
+    it("serves byte ranges of static assets", async () => {
+      const file = await fsp.readFile(resolve(fixtureDir, "public/favicon.ico"));
+      const size = file.length;
+      const fetchRange = (range: string) =>
+        callHandler({ url: "/favicon.ico", headers: { Range: range } }, { binary: true });
+
+      for (const [range, start, end] of [
+        ["bytes=0-99", 0, 99],
+        ["bytes=-10", size - 10, size - 1],
+        [`bytes=${size - 20}-`, size - 20, size - 1],
+      ] as const) {
+        const { status, headers, data } = await fetchRange(range);
+        expect(status).toBe(206);
+        expect(headers["accept-ranges"]).toBe("bytes");
+        expect(headers["content-range"]).toBe(`bytes ${start}-${end}/${size}`);
+        // Bun sends streamed bodies chunked, without `Content-Length`
+        if (ctx.preset !== "bun") {
+          expect(headers["content-length"]).toBe(String(end - start + 1));
+        }
+        expect(data).toEqual(file.subarray(start, end + 1));
+      }
+
+      const unsatisfiable = await fetchRange(`bytes=${size}-`);
+      expect(unsatisfiable.status).toBe(416);
+      expect(unsatisfiable.headers["content-range"]).toBe(`bytes */${size}`);
+
+      const full = await callHandler({ url: "/favicon.ico" }, { binary: true });
+      expect(full.status).toBe(200);
+      expect(full.headers["content-length"]).toBe(String(size));
+      expect(full.data).toEqual(file);
+    });
+
+    it("evaluates conditional requests for static assets", async () => {
+      const url = "/build/test.txt";
+      const { headers } = await callHandler({ url });
+      const etag = headers.etag as string;
+      const lastModified = headers["last-modified"] as string;
+      const before = new Date(Date.parse(lastModified) - 1000).toUTCString();
+      const after = new Date(Date.parse(lastModified) + 1000).toUTCString();
+      const statusOf = async (headers: Record<string, string>) =>
+        (await callHandler({ url, headers })).status;
+
+      const notModified = await callHandler({ url, headers: { "If-None-Match": etag } });
+      expect(notModified.status).toBe(304);
+      expect(notModified.headers.etag).toBe(etag);
+      expect(await statusOf({ "If-None-Match": `"stale", W/${etag}` })).toBe(304);
+      expect(await statusOf({ "If-None-Match": "*" })).toBe(304);
+      expect(await statusOf({ "If-Modified-Since": lastModified })).toBe(304);
+      expect(await statusOf({ "If-Modified-Since": before })).toBe(200);
+      // `If-Modified-Since` is ignored when `If-None-Match` is present (RFC 9110 13.1.3)
+      expect(await statusOf({ "If-None-Match": '"stale"', "If-Modified-Since": after })).toBe(200);
+
+      expect(await statusOf({ "If-Match": etag })).toBe(200);
+      expect(await statusOf({ "If-Match": "*" })).toBe(200);
+      const failed = await callHandler({ url, headers: { "If-Match": '"stale"' } });
+      expect(failed.status).toBe(412);
+      expect(failed.headers["cache-control"]).toBe("no-store");
+      // `If-Match` needs a strong comparison (RFC 9110 13.1.1)
+      expect(await statusOf({ "If-Match": `W/${etag}` })).toBe(412);
+      expect(await statusOf({ "If-Unmodified-Since": lastModified })).toBe(200);
+      expect(await statusOf({ "If-Unmodified-Since": before })).toBe(412);
+      // `If-Unmodified-Since` is ignored when `If-Match` is present (RFC 9110 13.1.4)
+      expect(await statusOf({ "If-Match": etag, "If-Unmodified-Since": before })).toBe(200);
+      expect(await statusOf({ "If-Match": '"stale"', Range: "bytes=0-1" })).toBe(412);
+    });
+
+    it("serves compressed static assets whole for byte range requests", async () => {
+      const { status, headers } = await callHandler({
+        url: "/_openapi.json",
+        headers: { "Accept-Encoding": "br", Range: "bytes=0-9" },
+      });
+      expect(status).toBe(200);
+      expect(headers["content-encoding"]).toBe("br");
+      expect(headers["content-range"]).toBeUndefined();
+      expect(headers["accept-ranges"]).toBeUndefined();
+    });
+
+    // Selection depends on `Accept-Encoding` whatever the request sent (RFC 9110 12.5.5)
+    it.each(["br", "gzip;q=0", ""])(
+      "varies compressed static assets on Accept-Encoding (%j)",
+      async (acceptEncoding) => {
+        const { status, headers } = await callHandler({
+          url: "/_openapi.json",
+          headers: { "Accept-Encoding": acceptEncoding },
+        });
+        expect(status).toBe(200);
+        expect(headers["vary"]).toContain("Accept-Encoding");
+      }
+    );
+
+    it.runIf(ctx.nitro!.options.prerender.autoSubfolderIndex)(
+      "serves a directory index for its directory path",
+      async () => {
+        for (const url of ["/prerender", "/prerender/"]) {
+          const { status, headers } = await callHandler({ url });
+          expect(status).toBe(200);
+          expect(headers["last-modified"]).toBeDefined();
+        }
+      }
+    );
 
     it("serve static asset via internal fetch", async () => {
       const { data } = await callHandler({ url: "/fetch-public-asset" });
@@ -663,6 +773,11 @@ export function testNitro(
     });
   });
 
+  it("inlines bundler-only ESM in packages without `type: module`", async () => {
+    const { data } = await callHandler({ url: "/bundler-esm" });
+    expect(data).toBe("@fixture/nitro-bundler-esm");
+  });
+
   it("requires builtins from bundled CommonJS", async () => {
     const { data } = await callHandler({ url: "/cjs-builtins" });
     expect(data).toBe("ok");
@@ -708,6 +823,11 @@ export function testNitro(
     expect((await callHandler({ url: "/api/storage/legacy?base=test&key=hello" })).data).toBe(
       "world"
     );
+  });
+
+  it("expands env placeholders in kv mount options at runtime", async () => {
+    const { data } = await callHandler({ url: "/api/storage/env" });
+    expect(data).toEqual({ base: "https://test.com", fallback: "fallback" });
   });
 
   if (additionalTests) {
@@ -1044,6 +1164,15 @@ export function testNitro(
       expect(head.headers["x-handler"]).toBe("head");
     });
 
+    it("Does not answer HEAD requests with `head: false` GET routes (config)", async () => {
+      const get = await callHandler({ url: "/api/methods/no-head" });
+      expect(get.status).toBe(200);
+      expect(get.headers["x-handler"]).toBe("get");
+      const head = await callHandler({ url: "/api/methods/no-head", method: "HEAD" });
+      expect(head.status).not.toBe(200);
+      expect(head.headers["x-handler"]).toBeUndefined();
+    });
+
     it("Runs GET-scoped middleware for HEAD requests", async () => {
       for (const method of ["GET", "HEAD"]) {
         const denied = await callHandler({ url: "/api/methods/guarded", method });
@@ -1110,6 +1239,13 @@ export function testNitro(
     });
   });
 
+  it("json imports keep their contents", async () => {
+    const { data } = await callHandler({ url: "/json-import" });
+    expect(data).toEqual({
+      text: 'This file must keep import.meta.dev, import.meta.preset and "import.meta.baseURL" verbatim.',
+    });
+  });
+
   it("import attributes (bytes and text)", async () => {
     const textAsset = "this is an asset from a text file from nitro";
     const { data } = await callHandler({ url: "/import-attributes" });
@@ -1135,6 +1271,7 @@ export function testNitro(
       // Source files imported as text keep their contents (attribute syntax is not rewritten)
       source: { verbatim: true, rewritten: false },
       commented: { isString: true, text: textAsset },
+      commentedScript: { isSource: true, evaluated: false },
     });
   });
 
@@ -1147,6 +1284,13 @@ export function testNitro(
     for (const key in data) {
       if (ctx.preset === "deno-server" && key === "globals:BroadcastChannel") {
         continue; // unstable API
+      }
+      if (
+        ctx.preset === "zephyr" &&
+        key.startsWith("globals:") &&
+        ctx.nitro!.options.builder === "rspack"
+      ) {
+        continue;
       }
       if (
         ctx.preset.includes("cloudflare") &&

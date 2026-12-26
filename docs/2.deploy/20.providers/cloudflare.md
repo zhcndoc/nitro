@@ -42,6 +42,18 @@ export default defineConfig({
 
 :pm-x{command="wrangler deploy"}
 
+::note
+Nitro 只从项目根目录读取 Wrangler 配置文件（`wrangler.json`、`wrangler.jsonc` 或 `wrangler.toml`），不会读取父目录。如果 monorepo 的父目录中存在其他 Worker 的配置，`wrangler deploy` 会拒绝运行。请使用 `nitro deploy` 或 `wrangler deploy --config .output/server/wrangler.json`。`nitro preview` 也可使用，但只有项目根目录中存在自己的 Wrangler 配置文件时才会加载 `.dev.vars`。
+::
+
+### 静态资源响应头
+
+[`routeRules`](/docs/routing#route-rules) 中的响应头也会写入静态资源的 `_headers` 文件。Cloudflare 会合并所有匹配同一文件的规则所设置的值，因此更具体的规则会先移除相应响应头（`! name`），再设置新值。
+
+部署后，Workers 会按路径的字母顺序应用规则。如果一条规则排在范围更广的规则前面，例如 `/` 排在 `/**` 之前，或 `/p/0.txt` 排在 `/p/:name` 之前，就无法替换后者为静态资源设置的响应头。同时匹配两条规则的文件会得到合并后的值。如果还有一条范围更广的规则设置了相同的响应头，前一条宽泛规则匹配的其他文件也会得到合并后的值。浏览器会忽略具有多个值的 `Cross-Origin-Resource-Policy`、`Cross-Origin-Opener-Policy` 和 `Cross-Origin-Embedder-Policy` 响应头，因此这些响应头以最后执行的规则（范围更广的那条）为准。如果排在前面的规则来自您自己的 `_headers` 文件，情况也相同。Nitro 会在构建时发出警告。
+
+您自己的 `_headers` 规则写在自动生成的规则之后，其值会合并到匹配文件的响应头中。若要替换生成的值，请先在规则中移除该响应头（`! name`）。
+
 ### 运行时钩子
 
 你可以使用下面的[运行时钩子](/docs/plugins#nitro-runtime-hooks)来扩展 [Worker 处理程序](https://developers.cloudflare.com/workers/runtime-apis/handlers/)。
@@ -256,6 +268,10 @@ export default defineConfig({
 
 Nitro 自动生成一个 `_routes.json` 文件，用于控制哪些路由由文件提供，哪些由 Worker 脚本提供。自动生成的路由文件可以通过配置选项 `cloudflare.pages.routes` 覆盖（[了解更多](https://developers.cloudflare.com/pages/platform/functions/routing/#functions-invocation-routes)）。
 
+路由规则中的重定向也会写入 `_redirects` 文件，Cloudflare 会将其应用到文件请求（由 Worker 处理的请求则由 Nitro 运行时重定向）。如果更具体的路由规则通过 `redirect: false` 排除某个路径，Nitro 会在重定向规则前写入一条将该路径重写到自身的规则，以便正常提供该路径下的文件。这要求规则不限定方法，且路径可用 `_redirects` 表达。限定方法（`GET /blog/feed.xml`）、含正则表达式参数或单段 `*` 的排除规则不会写入，这些路径下的文件仍会按范围更广的规则重定向。
+
+对于已到达目标地址的请求，运行时不会再次重定向。如果重定向规则匹配自身的整个目标范围（例如从 `/docs/**` 到 `/docs/v2/**`，或从 `/**` 到 `/maintenance`），Nitro 会在重定向前写入一条将目标路径重写到自身的规则，以便正常提供文件，避免循环重定向。目标必须是同一站点上的普通路径，可以以 `/**` 结尾。如果目标包含参数、仅部分匹配重定向规则，或目标本身为 `/**`，则不会写入这条重写规则。
+
 ### 本地预览
 
 你可以使用 [Wrangler](https://github.com/cloudflare/workers-sdk/tree/main/packages/wrangler) 在本地预览你的应用：
@@ -409,6 +425,27 @@ defineHandler(async (event) => {
 })
 ```
 
+### Hono 绑定（`c.env`）
+
+Nitro 调用[服务端入口](/docs/server-entry)的 `fetch` 时只传入请求，因此直接导出的 [Hono](https://hono.dev) 应用收到的 `c.env` 为空。请封装应用以便将 Cloudflare 绑定传给 Hono。
+
+```ts [server.ts]
+import { Hono } from "hono";
+import type { ServerRequest } from "nitro/types";
+
+const app = new Hono<{ Bindings: Env }>();
+
+app.get("/", async (c) => {
+  return c.text((await c.env.MY_KV.get("key")) ?? "Not found");
+});
+
+export default {
+  fetch: (req: ServerRequest) => app.fetch(req, req.runtime?.cloudflare?.env),
+};
+```
+
+`Env` 是由 `wrangler types` 生成的绑定类型，详见[为绑定添加类型](#typing-bindings)。
+
 ### 绑定类型
 
 使用 [`wrangler types`](https://developers.cloudflare.com/workers/languages/typescript/#generate-types) 根据 Wrangler 配置为绑定和 Workers 运行时生成类型。该命令会写入 `worker-configuration.d.ts` 文件，并在其中声明全局 `Env` 接口。
@@ -542,8 +579,32 @@ export default defineConfig({
 
 - 绑定（KV、D1、R2 等）的本地数据会持久化到 `.wrangler/state/v3`，并与 `wrangler dev` 共享。
 - 无论 `compatibility_date` 如何设置，都会使用已安装的 `miniflare` 所支持的最新兼容性日期。
-- Nitro 会提供静态资源。可使用从 [`server.ts`](#durable-objects) 导出的本地 Durable Objects、Workflows 和 `WorkerEntrypoint`；但无法使用指向其他 Worker 的绑定（`services`、`tail_consumers`、外部 Durable Objects 和 Workflows）以及队列消费者。
+- 静态资源由 Nitro 提供。可以使用从 [`server.ts`](#durable-objects) 导出的本地 Durable Objects、Workflows 和 `WorkerEntrypoint`。指向其他 Worker 的绑定（`services`、`tail_consumers`、外部 Durable Objects 和 Workflows）及队列消费者默认不可用。请使用 [`cloudflare.miniflareOptions`](#miniflare-options) 配置它们。
 - 设置 `cloudflare.wrangler` 后，它会与最近的 Wrangler 配置文件合并。
+
+#### [Miniflare 选项]{#miniflare-options}
+
+使用 `cloudflare.miniflareOptions` 选项可将 [Miniflare 选项](https://github.com/cloudflare/workers-sdk/tree/main/packages/miniflare#readme)传给开发服务器。这些选项优先于 Wrangler 配置，仅在开发环境中使用。
+
+例如，要使用另一个通过 `wrangler dev` 运行的 Worker 中的 Durable Object，请让两个 Worker 共用一个开发注册表目录。
+
+```ts [nitro.config.ts]
+import { defineConfig } from "nitro";
+
+export default defineConfig({
+  preset: "cloudflare_module",
+  cloudflare: {
+    miniflareOptions: {
+      unsafeDevRegistryPath: ".wrangler/registry",
+      durableObjects: {
+        ROOM: { className: "RoomObject", scriptName: "realtime-worker" },
+      },
+    },
+  },
+})
+```
+
+然后将 `WRANGLER_REGISTRY_PATH` 环境变量设置为同一目录的绝对路径，再启动另一个 Worker。如果没有设置 `unsafeDevRegistryPath`，开发服务器就会因找不到另一个 Worker 而无法启动。
 
 #### Wrangler environments
 

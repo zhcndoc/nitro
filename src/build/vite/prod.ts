@@ -12,6 +12,7 @@ import { writeBuildInfo } from "../info.ts";
 import { readFile, rm } from "node:fs/promises";
 import { isTest, isCI } from "std-env";
 import { readBuiltServiceEntry } from "./services.ts";
+import { markBuiltInProcess } from "./_state.ts";
 import { writeAssetsManifest } from "./_assets-build.ts";
 import type { RolldownOutput } from "rolldown";
 
@@ -48,7 +49,7 @@ export async function buildEnvironments(ctx: NitroPluginContext, builder: ViteBu
       }
       continue;
     }
-    if (!isTest && !isCI) console.log();
+    if (!isTest && !isCI && nitro.options.logLevel > 2) console.log();
     nitro.logger.start(`Building [${fmtName}]`);
     await builder.build(env);
   }
@@ -78,7 +79,7 @@ export async function buildEnvironments(ctx: NitroPluginContext, builder: ViteBu
   // Stage 2: Build Nitro
   // ----------------------------------------------
 
-  if (!isTest && !isCI) console.log();
+  if (!isTest && !isCI && nitro.options.logLevel > 2) console.log();
   const buildInfo = [
     ["preset", nitro.options.preset],
     ["compatibility", formatCompatibilityDate(nitro.options.compatibilityDate)],
@@ -130,9 +131,10 @@ export async function buildEnvironments(ctx: NitroPluginContext, builder: ViteBu
 
   // Write build info
   await writeBuildInfo(nitro, output);
+  markBuiltInProcess();
 
   // Show deploy and preview commands
-  if (!isTest && !isCI) console.log();
+  if (!isTest && !isCI && nitro.options.logLevel > 2) console.log();
   const previewCommand = nitro.options.framework.previewCommand || "npx vite preview";
   nitro.logger.success(`You can preview this build using \`${previewCommand}\``);
   if (nitro.options.commands.deploy) {

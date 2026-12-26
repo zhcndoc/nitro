@@ -69,6 +69,8 @@ export async function loadOptions(
   return options;
 }
 
+const defineNitroConfig = <T>(config: T): T => config;
+
 async function _loadUserConfig(
   configOverrides: NitroConfig = {},
   opts: LoadConfigOptions = {}
@@ -77,7 +79,7 @@ async function _loadUserConfig(
   configOverrides = klona(configOverrides);
 
   // @ts-ignore
-  globalThis.defineNitroConfig = globalThis.defineNitroConfig || ((c) => c);
+  globalThis.defineNitroConfig ||= defineNitroConfig;
 
   // Compatibility date
   let compatibilityDate: CompatibilityDateSpec | undefined =
@@ -227,9 +229,10 @@ const mergeEnvConfig = createDefu((obj, key, value, namespace) => {
 }) as (...sources: any[]) => any;
 
 // c12 layers also include overrides, rc, package.json and preset layers, which have no `cwd`
+// Inline `extends` layers have the `cwd` of their parent, but no `configFile` or `source`
 function resolveLayers(c12: ResolvedConfig<NitroConfig>): NitroConfigLayer[] {
   const c12Layers = c12.layers || [];
-  const rootLayer = c12Layers.find((layer) => layer.cwd && !layer.source);
+  const rootLayer = c12Layers.find((layer) => layer.cwd && layer.configFile && !layer.source);
   return [
     {
       cwd: c12.cwd!,

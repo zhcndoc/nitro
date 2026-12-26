@@ -116,7 +116,39 @@ export default defineConfig({
 
 路由模式支持通过 [rou3](https://github.com/h3js/rou3) 匹配通配符（例如，`/api/slow/**` 匹配 `/api/slow/` 下的所有路由）。
 
-## 代理路由规则
+### 从函数中排除文件
+
+每条 `functionRules` 路由都会得到一份完整的服务端构建产物。使用 `excludeFiles` 可移除函数从不加载的大型依赖。
+
+```ts [nitro.config.ts]
+import { defineConfig } from "nitro";
+
+export default defineConfig({
+  vercel: {
+    functions: {
+      // Removed from the main function and every `functionRules` function
+      excludeFiles: ["node_modules/@scope/native-binary-*/**"],
+    },
+    functionRules: {
+      // Replaces the base value, so this function keeps every file
+      "/api/agent": { maxDuration: "max", excludeFiles: [] },
+    },
+  },
+});
+```
+
+- 模式匹配的是函数的构建产物（`index.mjs`、`_chunks/`、`node_modules/`），而非源码路径。
+- `!pattern` 可以保留文件，指定目录名（例如 `node_modules/sharp`）会移除整个目录。
+- 规则中的值会直接替换基础值，两者不会合并。
+- 如果模式匹配到处理程序（`index.mjs`），构建会失败。如果没有匹配到任何文件，则会记录警告。
+- 匹配时不会跟随符号链接。同时打包多个版本的包时，文件位于 `node_modules/.nf3/<name>@<version>/`，因此请同时匹配两种路径（例如 `node_modules/{,.nf3/}@scope/pkg{,@*}/**`）。
+- 仅由已排除的包导入的依赖仍会保留。如需排除，请一并列出。
+
+::warning
+请确保函数在运行时绝不会加载已从该函数中排除的文件。
+::
+
+## [代理路由规则]{#proxy-route-rules}
 
 Nitro 通过在构建时生成 [CDN 级别的重写规则](https://vercel.com/docs/rewrites)，自动优化 Vercel 上的 `proxy` 路由规则。这意味着匹配的请求将在边缘进行代理，而无需调用无服务器函数，从而降低延迟和成本。
 
@@ -140,6 +172,26 @@ export default defineConfig({
 - 目标是**外部 URL**（以 `http://` 或 `https://` 开头）。
 - 规则上没有设置高级 `ProxyOptions`。
 
+通过 `proxy: false` 排除的路径不参与范围更广的 CDN 重写，由服务器函数处理。它们仍会应用范围更广的规则中的响应 `headers`，静态文件也不例外。
+
+```ts [nitro.config.ts]
+import { defineConfig } from "nitro";
+
+export default defineConfig({
+  routeRules: {
+    "/api/**": { proxy: "https://api.example.com/**" },
+    // Not proxied, served by Nitro
+    "/api/me/**": { proxy: false },
+  },
+});
+```
+
+如果路由无法准确表达 `proxy: false` 的生效范围，范围更广的规则会保留为运行时代理。这包括规则只适用于特定方法（例如 `"GET /api/me/**"`），且仅覆盖较宽泛规则的一部分方法，或两条规则的路径有重叠但没有嵌套关系（例如 `/api/*/private` 和 `/api/v1/**`）。使用 `vercel_static` 时没有服务器函数，因此这些路径的所有方法都会从 CDN 重写中排除。
+
+::warning
+CDN 重写在任何 Nitro 代码执行前生效，中间件和路由处理程序都无法检查该请求。`proxy: false` 只决定哪些请求要走代理，上游服务仍需自行实施访问控制。Vercel 匹配原始请求路径，因此已排除路径的其他写法（例如用 `/api/%6De` 表示 `/api/me`）仍会被代理。详见[上游服务的职责](/docs/routing#upstream-responsibilities)。
+::
+
 ### 回退到运行时代理
 
 当代理规则使用了以下任何 `ProxyOptions` 时，Nitro 会将其保留为由无服务器函数处理的运行时代理：
@@ -154,6 +206,28 @@ export default defineConfig({
 通过 `headers` 选项在路由规则上定义的响应头仍然会应用到 CDN 级别的重写。只有请求级别的 `ProxyOptions.headers`（发送到上游的）才需要运行时代理。
 ::
 
+## 响应头
+
+Nitro 会将路由规则的 `headers` 写入 Vercel 配置，使其同样适用于静态文件和 CDN 重写。使用 `headers: false` 重置响应头的路径会从范围更广的规则中排除。
+
+```ts [nitro.config.ts]
+import { defineConfig } from "nitro";
+
+export default defineConfig({
+  routeRules: {
+    "/blog/**": { headers: { "cache-control": "public, s-maxage=3600" } },
+    // Does not get the `cache-control` header of `/blog/**`
+    "/blog/drafts/**": { headers: false },
+  },
+});
+```
+
+如果 `headers: false` 路径与某条规则的路径重叠但没有嵌套关系（例如 `/api/*/private` 和 `/api/v1/**`），同时匹配两者的路径也会从该规则中排除。这些路径中的静态文件和 CDN 重写不会获得该规则设置的响应头。如果它们需要 `content-security-policy` 等响应头，请优先使用嵌套路径。
+
+::warning
+Vercel 匹配原始请求路径，因此重置路径的其他写法（例如用 `/blog/%64rafts` 表示 `/blog/drafts`）仍会获得范围更广的规则设置的响应头。避免私有响应进入 CDN 缓存时，不能只依赖 `headers: false`。请仅在对所有人公开的路径上设置公开的 `cache-control`，切勿对 `/**` 设置该值。返回用户数据的处理程序应发送 `cache-control: private, no-store`。
+::
+
 ## 定时任务（Cron 作业）
 
 :read-more{title="Vercel 定时任务" to="https://vercel.com/docs/cron-jobs"}
@@ -164,13 +238,15 @@ Nitro 会在构建时自动将你的 [`scheduledTasks`](/docs/tasks#scheduled-ta
 import { defineConfig } from "nitro";
 
 export default defineConfig({
+  // Standalone Nitro scans `serverDir` for tasks (`server/tasks/`)
+  serverDir: "./server",
   experimental: {
     tasks: true
   },
   scheduledTasks: {
-    // 每小时运行 `cms:update`
+    // Run `cms:update` every hour
     '0 * * * *': ['cms:update'],
-    // 每天午夜运行 `db:cleanup`
+    // Run `db:cleanup` every day at midnight
     '0 0 * * *': ['db:cleanup']
   }
 })
@@ -304,6 +380,31 @@ export default defineHandler(async (event) => {
 ## 自定义构建输出配置
 
 你可以在 `nitro.config` 中使用 `vercel` 键下的 `vercel.config` 提供额外的[构建输出配置](https://vercel.com/docs/build-output-api/v3)。它会与内置的自动生成配置合并。
+
+## 静态 404 页面
+
+默认情况下，如果请求没有匹配到文件或路由，就会调用服务器函数渲染 404 响应。如果站点大部分页面都已预渲染，可以改为提供静态的 `404.html`。
+
+```ts [nitro.config.ts]
+import { defineConfig } from "nitro";
+
+export default defineConfig({
+  vercel: {
+    staticNotFound: true,
+  },
+  prerender: {
+    routes: ["/404.html"],
+  },
+});
+```
+
+`404.html` 文件可以像上面那样通过预渲染生成，也可以来自公共目录。文件、路由和路由规则仍优先生效。
+
+::important
+未匹配的请求不再到达服务器，因此中间件不会为这些请求运行。如果渲染器还要提供未预渲染的页面，请在 [`ssrRoutes`](/config/features#ssrroutes) 中列出它们，否则访问这些页面时会返回静态 404 页面。
+::
+
+如果没有 `404.html` 或应用有[服务端入口](/docs/server-entry)来处理所有未匹配的请求，该选项会被忽略，并显示警告。如果为 `/**` 设置了 `isr` 路由规则，该选项同样不会生效。
 
 ## 公共资源缓存
 

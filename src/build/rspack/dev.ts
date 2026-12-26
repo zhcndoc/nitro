@@ -1,7 +1,7 @@
 import type { Nitro } from "nitro/types";
 import type { Compiler, Configuration, Stats, Watching } from "@rspack/core";
 import { existsSync } from "node:fs";
-import { basename, join, normalize } from "pathe";
+import { basename, join, normalize, resolve } from "pathe";
 import { debounce } from "perfect-debounce";
 import { scanHandlers } from "../../scan.ts";
 import { createWatcher } from "../../utils/watch.ts";
@@ -49,7 +49,7 @@ export async function watchDev(
 }
 
 export interface DevWatch {
-  /** Scans handlers, returning whether they changed. */
+  /** Scans handlers (and plugins and tasks), returning whether they changed. */
   scan: () => Promise<boolean>;
   /** Watch `ignored` option (output and virtual module placeholders). */
   ignored: RegExp;
@@ -76,19 +76,31 @@ export function createDevWatch(
     outputChanged?: (stats: Stats) => boolean;
   }
 ): DevWatch {
+  const entry = resolve(nitro.options.output.serverDir, "index.mjs");
   const { pluginsHost } = opts;
   // Virtual modules are rendered again by the next build
   let stale = false;
   let force = false;
   let handlers: string | undefined;
+  // Builds rescan on removed files besides the watcher: scans run one at a time so that an older
+  // scan never applies its results after a newer one
+  let scanning: Promise<unknown> = Promise.resolve();
 
-  async function scan() {
-    await scanHandlers(nitro);
-    nitro.routing.sync();
-    const scanned = JSON.stringify(nitro.scannedHandlers);
-    const changed = scanned !== handlers;
-    handlers = scanned;
-    return changed;
+  function scan() {
+    const result = scanning.then(async () => {
+      await scanHandlers(nitro);
+      nitro.routing.sync();
+      const scanned = JSON.stringify([
+        nitro.scannedHandlers,
+        nitro.options.plugins,
+        nitro.options.tasks,
+      ]);
+      const changed = scanned !== handlers;
+      handlers = scanned;
+      return changed;
+    });
+    scanning = result.catch(() => {});
+    return result;
   }
 
   const reload = debounce(async () => {
@@ -108,11 +120,14 @@ export function createDevWatch(
   const otherDirs = nitro.options.scanDirs.flatMap((dir) => [
     join(dir, "plugins"),
     join(dir, "modules"),
+    join(dir, "tasks"),
   ]);
 
   const watchReloadEvents = new Set(["add", "addDir", "unlink", "unlinkDir"]);
   const scanDirsWatcher = createWatcher(nitro, [...handlerDirs, ...otherDirs], {
     ignoreInitial: true,
+    // A file removed and re-added within 100ms is reported as a `change` with `atomic`
+    atomic: false,
   }).on("all", (event, path) => {
     if (watchReloadEvents.has(event)) {
       // Changes of handler dirs only matter when the scanned handlers change
@@ -125,6 +140,7 @@ export function createDevWatch(
   const serverEntryRe = /^server\.[mc]?[jt]sx?$/;
   const rootDirWatcher = createWatcher(nitro, nitro.options.rootDir, {
     ignoreInitial: true,
+    atomic: false,
     depth: 0,
   }).on("all", (event, path) => {
     if (watchReloadEvents.has(event) && serverEntryRe.test(basename(path))) {
@@ -198,7 +214,7 @@ export function createDevWatch(
       if (nitro.options.logging.buildSuccess) {
         nitro.logger.success(`Server built`, start ? `in ${Date.now() - start}ms` : "");
       }
-      nitro.hooks.callHook("dev:reload");
+      nitro.hooks.callHook("dev:reload", { entry });
     });
     compiler.hooks.failed.tap("nitro:dev", (error) => {
       reloaded = false;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PublicAssetDir } from "nitro/types";
-import { getPublicAssetRoutes } from "../../src/presets/vercel/utils.ts";
+import { getPublicAssetRoutes } from "../../src/presets/vercel/routes.ts";
 
 const asset = (dir: Partial<PublicAssetDir>): PublicAssetDir =>
   ({ dir: "public", ...dir }) as PublicAssetDir;
@@ -89,6 +89,15 @@ describe("getPublicAssetRoutes", () => {
         routeRules: { "/build/**": { headers: { "x-test": "test" } } },
       })
     ).toEqual([{ src: "/build/(.*)", cacheControl: ONE_YEAR }]);
+  });
+
+  it("does not cache a base that resets its headers", () => {
+    expect(
+      getPublicAssetRoutes([asset({ baseURL: "/build", fallthrough: false, maxAge: 3600 })], {
+        baseURL: "/",
+        routeRules: { "/build/**": { headers: false } },
+      })
+    ).toEqual([{ src: "/build/(.*)", cacheControl: undefined }]);
   });
 
   // Hardcoding a year would override the documented `maxAge` behavior

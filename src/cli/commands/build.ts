@@ -1,6 +1,6 @@
 import { defineCommand } from "citty";
 import type { DateString } from "compatx";
-import { build, copyPublicAssets, createNitro, prepare, prerender } from "nitro/builder";
+import { build, copyPublicAssets, createNitro, prepare, prerender } from "../../builder.ts";
 import { resolve } from "pathe";
 import { commonArgs } from "../common.ts";
 
@@ -26,6 +26,7 @@ export const buildArgs = {
   },
   envName: {
     type: "string",
+    alias: "mode",
     description:
       "The environment name used to apply `$env.<name>` config overrides and exposed as `import.meta.envName` (default: `production`).",
   },

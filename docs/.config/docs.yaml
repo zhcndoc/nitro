@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://unpkg.com/undocs/schema/config.json
 name: Nitro 中文文档
-shortDescription: 构建可部署到任何地方的全栈服务器
-description: 构建可部署到任何地方的全栈服务器，支持零配置部署到任何你喜欢的托管平台。
+shortDescription: 适用于各类项目的标准服务器
+description: 用同一个标准服务器构建 API、全栈应用和智能体工作流。任选框架，随处部署。
 github: zhcndoc/nitro
 url: https://nitro.zhcndoc.com
 themeColor: "pink"

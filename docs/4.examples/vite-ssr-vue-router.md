@@ -21,13 +21,13 @@ icon: i-logos-vue
     "preview": "vite preview"
   },
   "devDependencies": {
-    "@vitejs/plugin-vue": "^6.0.10",
+    "@vitejs/plugin-vue": "^6.1.2",
     "nitro": "latest",
-    "unhead": "^3.4.3",
+    "unhead": "^3.5.5",
     "vite": "latest",
     "vite-plugin-devtools-json": "^1.1.2",
-    "vue": "^3.5.44",
-    "vue-router": "^5.4.0"
+    "vue": "^3.5.48",
+    "vue-router": "^5.7.6"
   }
 }
 ```
